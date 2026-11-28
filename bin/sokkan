@@ -54,6 +54,8 @@ Commands:
   reload-caddy              Validate and live-reload Caddyfile inside Caddy container
   prune                     Safely prune dangling Docker images and build cache
   hash-password [pass]      Generate bcrypt password hash for Caddy basic_auth
+  enable-beszel             Enable and start optional Beszel monitoring hub
+  disable-beszel            Stop and disable Beszel hub & agent (keeps data volume)
   enable-agent              Configure and start the Beszel monitoring agent
   backup [file.tar.gz]      Backup .env, caddy/Caddyfile, and data/panel.db
   doctor                    Check Docker, web network, Caddy, Swap, and disk health
@@ -144,12 +146,71 @@ case "$CMD" in
     run_docker run --rm caddy:2 caddy hash-password --plaintext "$PASS"
     ;;
 
+  enable-beszel)
+    touch .env
+    EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+    NEW_PROFILES="$EXISTING_PROFILES"
+    case ",$NEW_PROFILES," in
+      *",beszel,"*) ;;
+      *) NEW_PROFILES="${NEW_PROFILES:+${NEW_PROFILES},}beszel" ;;
+    esac
+    grep -v '^COMPOSE_PROFILES=' .env > .env.tmp || true
+    mv .env.tmp .env
+    printf 'COMPOSE_PROFILES=%s\n' "$NEW_PROFILES" >> .env
+    chmod 600 .env
+    echo "[+] Starting Beszel monitoring hub..."
+    run_docker compose up -d beszel
+    echo "[+] Beszel is enabled (COMPOSE_PROFILES=${NEW_PROFILES})."
+    echo "    Internal URL for Sokkan Overview: http://beszel:8090"
+    echo "    To also enable the host agent later, run: sokkan enable-agent"
+    ;;
+
+  disable-beszel)
+    if [ -f .env ]; then
+      EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+      NEW_PROFILES=""
+      IFS=',' read -ra PARTS <<< "$EXISTING_PROFILES"
+      for p in "${PARTS[@]}"; do
+        p="${p// /}"
+        if [ -n "$p" ] && [ "$p" != "beszel" ] && [ "$p" != "agent" ]; then
+          NEW_PROFILES="${NEW_PROFILES:+${NEW_PROFILES},}$p"
+        fi
+      done
+      grep -v '^COMPOSE_PROFILES=' .env > .env.tmp || true
+      mv .env.tmp .env
+      if [ -n "$NEW_PROFILES" ]; then
+        printf 'COMPOSE_PROFILES=%s\n' "$NEW_PROFILES" >> .env
+      fi
+      chmod 600 .env
+    fi
+    echo "[+] Stopping and removing Beszel containers (data volume preserved)..."
+    run_docker compose --profile beszel --profile agent stop beszel beszel-agent 2>/dev/null || true
+    run_docker compose --profile beszel --profile agent rm -f beszel beszel-agent 2>/dev/null || true
+    echo "[+] Beszel disabled. Re-enable anytime with: sokkan enable-beszel"
+    ;;
+
   enable-agent)
     if [ -x "${INSTALL_DIR}/enable-agent.sh" ]; then
       exec "${INSTALL_DIR}/enable-agent.sh"
     else
-      echo "Error: ${INSTALL_DIR}/enable-agent.sh not found." >&2
-      exit 1
+      read -rp "Paste the Beszel public key (ssh-ed25519 ...): " KEY
+      [ -n "$KEY" ] || { echo "Error: Empty key." >&2; exit 1; }
+      touch .env
+      EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+      NEW_PROFILES="$EXISTING_PROFILES"
+      for p in beszel agent; do
+        case ",$NEW_PROFILES," in
+          *",$p,"*) ;;
+          *) NEW_PROFILES="${NEW_PROFILES:+${NEW_PROFILES},}$p" ;;
+        esac
+      done
+      grep -v '^BESZEL_KEY=' .env | grep -v '^COMPOSE_PROFILES=' > .env.tmp || true
+      mv .env.tmp .env
+      printf 'BESZEL_KEY="%s"\nCOMPOSE_PROFILES=%s\n' "$KEY" "$NEW_PROFILES" >> .env
+      chmod 600 .env
+      run_docker compose up -d beszel beszel-agent
+      sleep 2
+      run_docker logs beszel-agent --tail 15 || true
     fi
     ;;
 

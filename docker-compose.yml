@@ -29,17 +29,19 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
 
+  # Beszel Hub is disabled by default; enable anytime with: sokkan enable-beszel
   beszel:
     image: henrygd/beszel:latest
     container_name: beszel
     restart: unless-stopped
     mem_limit: 200m
+    profiles: ["beszel"]
     volumes:
       - beszel_data:/beszel_data
       - beszel_socket:/beszel_socket
     networks: [web]
 
-  # Agent starts once COMPOSE_PROFILES=agent is enabled via ./enable-agent.sh
+  # Agent starts once enabled via: sokkan enable-agent
   beszel-agent:
     image: henrygd/beszel-agent:latest
     container_name: beszel-agent

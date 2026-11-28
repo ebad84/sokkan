@@ -2018,6 +2018,51 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
   }
 });
 
+app.get('/api/projects/:id/env', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const id = String(req.params.id || '');
+    const existing = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as ProjectRow | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'پروژه پیدا نشد.' });
+      return;
+    }
+    if (!canAccessResource(user, existing.owner_user_id)) {
+      res.status(403).json({ error: 'شما مجوز مشاهده متغیرهای محیطی این پروژه را ندارید.' });
+      return;
+    }
+
+    const envMap = safeJsonObject(decryptSecret(existing.env_vars_enc));
+    const entries = Object.entries(envMap).map(([key, value]) => ({
+      key,
+      value: String(value ?? '').replace(/[\r\n]+/g, ' '),
+    }));
+    const rawEnvText = entries.map((e) => `${e.key}=${e.value}`).join('\n');
+
+    res.setHeader('Cache-Control', 'no-store');
+    const wantDownload = req.query.download === '1' || req.query.download === 'true';
+    if (wantDownload) {
+      const safeSlug = existing.slug.replace(/[^a-zA-Z0-9._-]/g, '') || 'project';
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.env"`);
+      res.send(rawEnvText ? `${rawEnvText}\n` : '');
+      return;
+    }
+
+    res.json({
+      projectId: existing.id,
+      slug: existing.slug,
+      count: entries.length,
+      entries,
+      rawEnvText,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'خطا در خواندن متغیرهای محیطی پروژه',
+    });
+  }
+});
+
 app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const user = req.authUser!;

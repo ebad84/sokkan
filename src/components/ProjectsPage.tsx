@@ -3,6 +3,8 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
+  FileText,
   GitBranch,
   Globe,
   Loader2,
@@ -552,6 +554,13 @@ export function ProjectsPage({
   const [editRotatedSecret, setEditRotatedSecret] = useState('');
   const [editError, setEditError] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [envPreviewOpen, setEnvPreviewOpen] = useState(false);
+  const [envPreviewLoading, setEnvPreviewLoading] = useState(false);
+  const [envPreviewText, setEnvPreviewText] = useState('');
+  const [envPreviewLoaded, setEnvPreviewLoaded] = useState(false);
+  const [envPreviewError, setEnvPreviewError] = useState('');
+  const [envCopied, setEnvCopied] = useState(false);
+  const [envDownloading, setEnvDownloading] = useState(false);
 
   const loadGitHubAppRepos = useCallback(async () => {
     setLoadingGhRepos(true);
@@ -790,7 +799,31 @@ export function ProjectsPage({
     }
   };
 
-  const openEditModal = (p: Project) => {
+  const fetchProjectEnvText = async (projectId: string) => {
+    const res = await apiFetch<{
+      projectId: string;
+      slug: string;
+      count: number;
+      rawEnvText: string;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/env`);
+    return res.rawEnvText ?? '';
+  };
+
+  const loadEnvPreview = async (projectId: string) => {
+    setEnvPreviewLoading(true);
+    setEnvPreviewError('');
+    try {
+      const raw = await fetchProjectEnvText(projectId);
+      setEnvPreviewText(raw);
+      setEnvPreviewLoaded(true);
+    } catch (err) {
+      setEnvPreviewError(err instanceof Error ? err.message : 'خطا در دریافت فایل .env');
+    } finally {
+      setEnvPreviewLoading(false);
+    }
+  };
+
+  const openEditModal = (p: Project, opts?: { openEnvPreview?: boolean }) => {
     setEditingProject(p);
     setEditDomain(p.domain);
     setEditPort(p.containerPort);
@@ -811,6 +844,67 @@ export function ProjectsPage({
     setEditDeletedEnvKeys([]);
     setEditRotatedSecret('');
     setEditError('');
+    setEnvPreviewText('');
+    setEnvPreviewLoaded(false);
+    setEnvPreviewError('');
+    setEnvCopied(false);
+    if (opts?.openEnvPreview) {
+      setEnvPreviewOpen(true);
+      void loadEnvPreview(p.id);
+    } else {
+      setEnvPreviewOpen(false);
+    }
+  };
+
+  const handleToggleEnvPreview = async () => {
+    if (!editingProject) return;
+    if (envPreviewOpen) {
+      setEnvPreviewOpen(false);
+      return;
+    }
+    setEnvPreviewOpen(true);
+    if (!envPreviewLoaded) {
+      await loadEnvPreview(editingProject.id);
+    }
+  };
+
+  const handleDownloadProjectEnv = async (project: Project) => {
+    setEnvDownloading(true);
+    setEnvPreviewError('');
+    try {
+      const raw =
+        editingProject?.id === project.id && envPreviewLoaded
+          ? envPreviewText
+          : await fetchProjectEnvText(project.id);
+      if (editingProject?.id === project.id && !envPreviewLoaded) {
+        setEnvPreviewText(raw);
+        setEnvPreviewLoaded(true);
+      }
+      const content = raw ? `${raw}\n` : '';
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${project.slug || 'project'}.env`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setEnvPreviewError(err instanceof Error ? err.message : 'دانلود فایل .env ناموفق بود');
+    } finally {
+      setEnvDownloading(false);
+    }
+  };
+
+  const handleCopyEnvText = async () => {
+    try {
+      await navigator.clipboard.writeText(envPreviewText);
+      setEnvCopied(true);
+      setTimeout(() => setEnvCopied(false), 1800);
+    } catch {
+      setEnvPreviewError('کپی در کلیپ‌بورد توسط مرورگر مسدود شد.');
+    }
   };
 
   const handleSaveEdit = async (e: FormEvent) => {
@@ -1143,7 +1237,14 @@ export function ProjectsPage({
                       {p.envKeys.length > 0 && (
                         <>
                           <span>·</span>
-                          <span className="tabular-nums">{p.envKeys.length} متغیر Env</span>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(p, { openEnvPreview: true })}
+                            title="مشاهده یا خروجی گرفتن فایل .env"
+                            className="tabular-nums text-slate-300 hover:text-sky-300 underline-offset-4 hover:underline cursor-pointer"
+                          >
+                            {p.envKeys.length} متغیر Env
+                          </button>
                         </>
                       )}
                       {p.networks && p.networks.length > 0 && (
@@ -1989,9 +2090,102 @@ export function ProjectsPage({
               </div>
 
               <div className="pt-2 border-t border-[#1F2937] space-y-2.5">
-                <div className="text-slate-300 font-medium">
-                  مدیریت متغیرهای محیطی (.env)
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-slate-300 font-medium">
+                    مدیریت متغیرهای محیطی (.env)
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleEnvPreview()}
+                      disabled={envPreviewLoading}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {envPreviewLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5" />
+                      )}
+                      {envPreviewOpen ? 'بستن متن .env' : 'مشاهده متن .env'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadProjectEnv(editingProject)}
+                      disabled={envDownloading}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {envDownloading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      دانلود .env
+                    </button>
+                  </div>
                 </div>
+
+                {envPreviewError && (
+                  <div className="text-[11px] text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
+                    {envPreviewError}
+                  </div>
+                )}
+
+                {envPreviewOpen && (
+                  <div className="bg-[#070B12] border border-[#1F2937] rounded-lg p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-mono text-slate-400" dir="ltr">
+                        {editingProject.slug}.env
+                        {envPreviewLoaded && envPreviewText
+                          ? ` (${envPreviewText.split('\n').length} خط)`
+                          : ''}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {envPreviewLoaded && envPreviewText && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyEnvText()}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-slate-200 bg-[#111827] hover:bg-[#1F2937] border border-[#1F2937] rounded-md cursor-pointer"
+                            >
+                              {envCopied ? (
+                                <Check className="w-3 h-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              {envCopied ? 'کپی شد' : 'کپی کل متن'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditBulkEnv(envPreviewText)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-sky-300 bg-[#111827] hover:bg-[#1F2937] border border-[#1F2937] rounded-md cursor-pointer"
+                            >
+                              انتقال به ویرایشگر یکجا
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    {envPreviewLoading ? (
+                      <div className="flex items-center gap-2 py-4 justify-center text-slate-400 text-xs">
+                        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                        در حال خواندن متغیرهای محیطی...
+                      </div>
+                    ) : envPreviewLoaded && !envPreviewText ? (
+                      <div className="text-[11px] text-slate-500 py-2">
+                        هیچ متغیر محیطی برای این پروژه ثبت نشده است.
+                      </div>
+                    ) : (
+                      <textarea
+                        readOnly
+                        dir="ltr"
+                        rows={Math.min(12, Math.max(4, envPreviewText.split('\n').length + 1))}
+                        value={envPreviewText}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-md p-2.5 text-emerald-200 font-mono text-[11px] leading-relaxed focus:outline-none focus:border-sky-500"
+                      />
+                    )}
+                  </div>
+                )}
                 {editingProject.envKeys.length > 0 && (
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-mono">
                     {editingProject.envKeys.map((k) => {

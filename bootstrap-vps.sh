@@ -12,7 +12,7 @@
 #        - Caddy        : reverse proxy + automatic HTTPS + Basic Auth
 #        - Sokkan Panel : GitHub CI/CD + One-Click Apps + Docker + Caddy UI
 #                         (/api/webhooks/* bypasses Basic Auth for HMAC)
-#        - Beszel       : lightweight server & container telemetry
+#        - Beszel       : optional server & container telemetry (--profile beszel, disabled by default)
 #        - Uptime Kuma  : optional (--profile kuma)
 #   5. CLI: installs global `sokkan` command to /usr/local/bin/sokkan
 #
@@ -26,7 +26,8 @@ TARGET_USER="${SUDO_USER:-$USER}"
 
 DOMAIN="${DOMAIN:-example.com}"
 PANEL_SUBDOMAIN="${PANEL_SUBDOMAIN:-sokkan}"      # -> sokkan.<domain>
-STATUS_SUBDOMAIN="${STATUS_SUBDOMAIN:-status}"    # -> status.<domain> (Beszel)
+INCLUDE_BESZEL="${INCLUDE_BESZEL:-no}"            # yes | no (disabled by default)
+STATUS_SUBDOMAIN="${STATUS_SUBDOMAIN:-status}"    # -> status.<domain> (Beszel, optional)
 KUMA_SUBDOMAIN="${KUMA_SUBDOMAIN:-kuma}"          # -> kuma.<domain> (optional)
 BASIC_AUTH_USER="${BASIC_AUTH_USER:-admin}"
 CADDY_EMAIL="${CADDY_EMAIL:-}"
@@ -55,14 +56,22 @@ if [ -t 0 ]; then
   read -r -p "Sokkan panel subdomain or FQDN (default: ${PANEL_SUBDOMAIN} -> ${PANEL_SUBDOMAIN}.${DOMAIN}): " IN_PANEL_SUB
   PANEL_SUBDOMAIN="${IN_PANEL_SUB:-$PANEL_SUBDOMAIN}"
 
-  read -r -p "Beszel monitoring subdomain or FQDN (default: ${STATUS_SUBDOMAIN} -> ${STATUS_SUBDOMAIN}.${DOMAIN}): " IN_STATUS_SUB
-  STATUS_SUBDOMAIN="${IN_STATUS_SUB:-$STATUS_SUBDOMAIN}"
-
   read -r -p "Email for Let's Encrypt SSL certificates (optional): " IN_EMAIL
   CADDY_EMAIL="${IN_EMAIL:-$CADDY_EMAIL}"
 
   read -r -p "Caddy Basic Auth username (default: ${BASIC_AUTH_USER}): " IN_USER
   BASIC_AUTH_USER="${IN_USER:-$BASIC_AUTH_USER}"
+
+  read -r -p "Enable Beszel monitoring (optional, disabled by default)? [y/N]: " ANS_BESZEL
+  case "${ANS_BESZEL:-N}" in
+    [yY]|[yY][eE][sS]) INCLUDE_BESZEL="yes" ;;
+    *) INCLUDE_BESZEL="no" ;;
+  esac
+
+  if [ "$INCLUDE_BESZEL" = "yes" ]; then
+    read -r -p "Beszel monitoring subdomain or FQDN (default: ${STATUS_SUBDOMAIN} -> ${STATUS_SUBDOMAIN}.${DOMAIN}): " IN_STATUS_SUB
+    STATUS_SUBDOMAIN="${IN_STATUS_SUB:-$STATUS_SUBDOMAIN}"
+  fi
 
   read -r -p "Enable Uptime Kuma monitoring as well? [y/N]: " ANS_KUMA
   case "${ANS_KUMA:-N}" in
@@ -70,6 +79,7 @@ if [ -t 0 ]; then
     *) INCLUDE_KUMA="no" ;;
   esac
 else
+  INCLUDE_BESZEL="${INCLUDE_BESZEL:-no}"
   INCLUDE_KUMA="${INCLUDE_KUMA:-no}"
 fi
 
@@ -288,10 +298,12 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
     printf '  }\n'
     printf '}\n\n'
 
-    printf '%s {\n' "$STATUS_FQDN"
-    printf '  # Beszel uses PocketBase Authorization header internally; rely on Beszel built-in login\n'
-    printf '  reverse_proxy beszel:8090\n'
-    printf '}\n\n'
+    if [ "$INCLUDE_BESZEL" = "yes" ]; then
+      printf '%s {\n' "$STATUS_FQDN"
+      printf '  # Beszel uses PocketBase Authorization header internally; rely on Beszel built-in login\n'
+      printf '  reverse_proxy beszel:8090\n'
+      printf '}\n\n'
+    fi
 
     if [ "$INCLUDE_KUMA" = "yes" ]; then
       printf '%s {\n' "$KUMA_FQDN"
@@ -320,9 +332,17 @@ set -euo pipefail
 cd "$(dirname "$0")"
 read -rp "Paste the Beszel public key (ssh-ed25519 ...): " KEY
 [ -n "$KEY" ] || { echo "Error: Empty key."; exit 1; }
+EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+NEW_PROFILES="$EXISTING_PROFILES"
+for p in beszel agent; do
+  case ",$NEW_PROFILES," in
+    *",$p,"*) ;;
+    *) NEW_PROFILES="${NEW_PROFILES:+${NEW_PROFILES},}$p" ;;
+  esac
+done
 grep -v '^BESZEL_KEY=' .env | grep -v '^COMPOSE_PROFILES=' > .env.tmp || true
 mv .env.tmp .env
-printf 'BESZEL_KEY="%s"\nCOMPOSE_PROFILES=agent\n' "$KEY" >> .env
+printf 'BESZEL_KEY="%s"\nCOMPOSE_PROFILES=%s\n' "$KEY" "$NEW_PROFILES" >> .env
 chmod 600 .env
 sudo docker compose up -d
 sleep 3
@@ -344,14 +364,23 @@ if [ "$TARGET_USER" != "root" ]; then
   sudo chown -R "${TARGET_USER}:${TARGET_USER}" "$INSTALL_DIR"
 fi
 
-log "11/11 Validating Caddyfile and starting stack (Caddy + Sokkan + Beszel)"
+log "11/11 Validating Caddyfile and starting stack (Caddy + Sokkan)"
 sudo docker compose config -q && echo "docker-compose.yml OK"
 sudo docker run --rm -v "${INSTALL_DIR}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 \
   caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 && echo "Caddyfile OK" || warn "Caddyfile validation failed!"
 
 PROFILE_ARGS=()
+ACTIVE_PROFILES=""
+if [ "$INCLUDE_BESZEL" = "yes" ]; then
+  PROFILE_ARGS+=(--profile beszel)
+  ACTIVE_PROFILES="${ACTIVE_PROFILES:+${ACTIVE_PROFILES},}beszel"
+fi
 if [ "$INCLUDE_KUMA" = "yes" ]; then
   PROFILE_ARGS+=(--profile kuma)
+  ACTIVE_PROFILES="${ACTIVE_PROFILES:+${ACTIVE_PROFILES},}kuma"
+fi
+if [ -n "$ACTIVE_PROFILES" ] && ! grep -q '^COMPOSE_PROFILES=' "${INSTALL_DIR}/.env"; then
+  echo "COMPOSE_PROFILES=${ACTIVE_PROFILES}" >> "${INSTALL_DIR}/.env"
 fi
 
 sudo docker compose "${PROFILE_ARGS[@]}" up -d --build --remove-orphans
@@ -376,12 +405,10 @@ NEXT STEPS
       - Layer 1 (Caddy Basic Auth): user=${BASIC_AUTH_USER} $([ "$GENERATED_PASS" = "yes" ] && echo "pass=${BASIC_AUTH_PASS}" || echo "(your chosen password)")
       - Layer 2 (Admin Login): set your Sokkan admin password on first visit.
       - Note: /api/webhooks/* bypasses Basic Auth so GitHub Webhooks work cleanly.
- 3. Open Beszel Monitoring:     https://${STATUS_FQDN}
-      a) Create admin user in Beszel
-      b) Click "Add System": Name=vps, Host=/beszel_socket/beszel.sock
-      c) Copy Public Key and run:  sokkan enable-agent
-      d) In Sokkan Overview -> Connect Beszel API with URL: http://beszel:8090
+ 3. Beszel Monitoring (optional):
+      $(if [ "$INCLUDE_BESZEL" = "yes" ]; then echo "Enabled at https://${STATUS_FQDN} (run 'sokkan enable-agent' after adding system)"; else echo "Disabled by default to save RAM. Enable anytime with: sokkan enable-beszel"; fi)
  4. Useful CLI commands:
       sokkan status          sokkan logs          sokkan update
+      sokkan enable-beszel   sokkan disable-beszel sokkan enable-agent
       sokkan reload-caddy    sokkan prune         sokkan doctor
 EOM

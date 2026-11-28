@@ -12,7 +12,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
   const [basicAuthUser, setBasicAuthUser] = useState('admin');
   const [dockerNetwork, setDockerNetwork] = useState('web');
   const [panelPort, setPanelPort] = useState(3000);
-  const [includeBeszel, setIncludeBeszel] = useState(true);
+  const [includeBeszel, setIncludeBeszel] = useState(false);
   const [configureUfw, setConfigureUfw] = useState(true);
 
   const [generated, setGenerated] = useState<{

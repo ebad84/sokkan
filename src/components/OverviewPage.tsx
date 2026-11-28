@@ -652,6 +652,17 @@ export function OverviewPage({
                 فعال‌سازی خواندن تاریخچه از Beszel
               </label>
             </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              سرویس Beszel به‌صورت پیش‌فرض روی سرور غیرفعال است تا رم کمتری مصرف شود. هر زمان نیاز داشتید، با دستور{' '}
+              <code className="font-mono text-sky-300 bg-[#111827] px-1.5 py-0.5 rounded" dir="ltr">
+                sokkan enable-beszel
+              </code>{' '}
+              آن را فعال و با{' '}
+              <code className="font-mono text-slate-300 bg-[#111827] px-1.5 py-0.5 rounded" dir="ltr">
+                sokkan disable-beszel
+              </code>{' '}
+              غیرفعال کنید.
+            </p>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs text-slate-400 mb-1">آدرس Beszel Hub</label>
