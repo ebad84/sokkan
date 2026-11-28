@@ -89,11 +89,14 @@ jobs:
       # ایمیج‌های سرویس‌های خود را بسازید و روی GHCR پوش کنید
       # سپس docker-compose.ghcr.yml باید از همان ایمیج‌ها با pull_policy: always استفاده کند
       - name: Trigger Sokkan Deploy
-        if: \${{ secrets.SOKKAN_WEBHOOK_URL != '' && secrets.SOKKAN_WEBHOOK_SECRET != '' }}
         env:
           WEBHOOK_URL: \${{ secrets.SOKKAN_WEBHOOK_URL }}
           WEBHOOK_SECRET: \${{ secrets.SOKKAN_WEBHOOK_SECRET }}
         run: |
+          if [ -z "\${WEBHOOK_URL:-}" ] || [ -z "\${WEBHOOK_SECRET:-}" ]; then
+            echo "SOKKAN_WEBHOOK_URL or SOKKAN_WEBHOOK_SECRET is not set; skipping webhook trigger."
+            exit 0
+          fi
           BODY="{\"ref\":\"refs/heads/\${GITHUB_REF_NAME}\",\"source\":\"github_actions\",\"sha\":\"\${GITHUB_SHA}\"}"
           SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')"
           curl -fsS -X POST "$WEBHOOK_URL" \
@@ -134,11 +137,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Trigger Sokkan Deploy
-        if: \${{ secrets.SOKKAN_WEBHOOK_URL != '' && secrets.SOKKAN_WEBHOOK_SECRET != '' }}
         env:
           WEBHOOK_URL: \${{ secrets.SOKKAN_WEBHOOK_URL }}
           WEBHOOK_SECRET: \${{ secrets.SOKKAN_WEBHOOK_SECRET }}
         run: |
+          if [ -z "\${WEBHOOK_URL:-}" ] || [ -z "\${WEBHOOK_SECRET:-}" ]; then
+            echo "SOKKAN_WEBHOOK_URL or SOKKAN_WEBHOOK_SECRET is not set; skipping webhook trigger."
+            exit 0
+          fi
           BODY="{\"ref\":\"refs/heads/\${GITHUB_REF_NAME}\",\"source\":\"github_actions\",\"sha\":\"\${GITHUB_SHA}\"}"
           SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')"
           curl -fsS -X POST "$WEBHOOK_URL" \
