@@ -1,8 +1,11 @@
 import {
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
   GitBranch,
   Globe,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
@@ -11,9 +14,19 @@ import {
   Terminal,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiFetch, streamDeploymentLogs } from '../api';
+import {
+  PIPELINE_STEPS,
+  extractLastLogLine,
+  formatElapsedClock,
+  formatElapsedPersian,
+  getElapsedSeconds,
+  getPipelineStepIndex,
+  useLiveNow,
+} from '../lib/deployProgress';
 import { GitHubAppPanel, GitHubRepoPicker } from './GitHubAppPanel';
 import type {
   Deployment,
@@ -190,14 +203,25 @@ export function DeploymentDrawer({
   const [deployment, setDeployment] = useState<Deployment | null>(null);
   const [logs, setLogs] = useState('');
   const [status, setStatus] = useState<string>('building');
+  const [currentStep, setCurrentStep] = useState<string>('git');
+  const [currentStepLabel, setCurrentStepLabel] = useState<string>('');
+  const [progressPercent, setProgressPercent] = useState<number>(5);
+  const [startedAt, setStartedAt] = useState<string>('');
+  const [finishedAt, setFinishedAt] = useState<string | null>(null);
   const [error, setError] = useState('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const isBuilding = status === 'building';
+  const nowMs = useLiveNow(Boolean(deploymentId) && isBuilding);
 
   useEffect(() => {
     if (!deploymentId) return;
     setError('');
     setLogs('');
-
+    setCurrentStep('git');
+    setCurrentStepLabel('در حال اتصال به جریان پایپ‌لاین...');
+    setProgressPercent(5);
+    setFinishedAt(null);
     let stopStream: (() => void) | undefined;
 
     const init = async () => {
@@ -206,18 +230,48 @@ export function DeploymentDrawer({
         setDeployment(dep);
         setLogs(dep.logs);
         setStatus(dep.status);
+        setStartedAt(dep.started_at);
+        setFinishedAt(dep.finished_at);
+        setCurrentStep(dep.current_step || (dep.status === 'success' ? 'done' : 'git'));
+        setCurrentStepLabel(
+          dep.current_step_label ||
+            (dep.status === 'success'
+              ? 'دیپلوی با موفقیت انجام شد'
+              : dep.status === 'failed'
+                ? 'دیپلوی با خطا متوقف شد'
+                : 'در حال اجرای پایپ‌لاین...'),
+        );
+        setProgressPercent(dep.status === 'success' ? 100 : (dep.progress_percent ?? 10));
 
         if (dep.status === 'building') {
           stopStream = streamDeploymentLogs(deploymentId, {
-            onInit: (initLogs, initStatus) => {
+            onInit: (initLogs, initStatus, meta) => {
               setLogs(initLogs);
               setStatus(initStatus);
+              if (meta?.started_at) setStartedAt(meta.started_at);
+              if (meta?.finished_at !== undefined) setFinishedAt(meta.finished_at);
+              if (meta?.current_step) setCurrentStep(meta.current_step);
+              if (meta?.current_step_label) setCurrentStepLabel(meta.current_step_label);
+              if (meta?.progress_percent !== undefined) setProgressPercent(meta.progress_percent);
             },
             onChunk: (chunk) => {
               setLogs((prev) => prev + chunk);
             },
-            onDone: (finalStatus) => {
+            onProgress: (prog) => {
+              if (prog.current_step) setCurrentStep(prog.current_step);
+              if (prog.current_step_label) setCurrentStepLabel(prog.current_step_label);
+              if (prog.progress_percent !== undefined) setProgressPercent(prog.progress_percent);
+            },
+            onDone: (finalStatus, meta) => {
               setStatus(finalStatus);
+              setFinishedAt(meta?.finished_at ?? new Date().toISOString());
+              if (meta?.current_step) setCurrentStep(meta.current_step);
+              if (meta?.current_step_label) setCurrentStepLabel(meta.current_step_label);
+              if (finalStatus === 'success') {
+                setProgressPercent(100);
+              } else if (meta?.progress_percent !== undefined) {
+                setProgressPercent(meta.progress_percent);
+              }
               onDeploymentFinished();
             },
             onError: (msg) => setError(msg),
@@ -241,33 +295,58 @@ export function DeploymentDrawer({
   if (!deploymentId) return null;
 
   const project = deployment ? projects.find((p) => p.id === deployment.project_id) : null;
+  const elapsedSec = getElapsedSeconds(startedAt || deployment?.started_at, finishedAt, nowMs);
+  const activeStepIdx = getPipelineStepIndex(currentStep);
+  const displayPercent = status === 'success' ? 100 : Math.max(4, Math.min(99, progressPercent));
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
       <div className="w-full max-w-4xl bg-[#111827] border border-[#1F2937] rounded-xl overflow-hidden flex flex-col max-h-[88vh]">
         <div className="px-5 py-4 border-b border-[#1F2937] flex items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <Terminal className="w-4 h-4 text-sky-400" />
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100 flex-wrap">
+              <Terminal className="w-4 h-4 text-sky-400 shrink-0" />
               <span>لاگ پایپ‌لاین دیپلوی</span>
               {project && <span className="text-slate-400">· {project.name}</span>}
             </div>
-            <div className="text-xs text-slate-400 flex items-center gap-2">
+            <div className="text-xs text-slate-400 flex items-center gap-2 flex-wrap">
               <span
-                className={
+                className={`inline-flex items-center gap-1.5 font-medium ${
                   status === 'success'
-                    ? 'text-emerald-400 font-medium'
+                    ? 'text-emerald-400'
                     : status === 'failed'
-                      ? 'text-red-400 font-medium'
-                      : 'text-amber-400 font-medium'
-                }
+                      ? 'text-red-400'
+                      : 'text-amber-400'
+                }`}
               >
+                {status === 'building' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {status === 'success' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                {status === 'failed' && <XCircle className="w-3.5 h-3.5" />}
                 {status === 'success'
                   ? 'موفق'
                   : status === 'failed'
                     ? 'ناموفق'
                     : 'در حال اجرا...'}
               </span>
+              {(startedAt || deployment?.started_at) && (
+                <>
+                  <span>·</span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-mono tabular-nums ${
+                      status === 'building'
+                        ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                        : 'bg-[#0B0F17] text-slate-300 border-[#1F2937]'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    <span>{formatElapsedClock(elapsedSec)}</span>
+                    <span className="font-sans text-[11px] opacity-90">
+                      ({formatElapsedPersian(elapsedSec)}
+                      {status === 'building' ? ' گذشته' : ''})
+                    </span>
+                  </span>
+                </>
+              )}
               {deployment?.commit_sha && (
                 <>
                   <span>·</span>
@@ -286,14 +365,80 @@ export function DeploymentDrawer({
               )}
             </div>
           </div>
-
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
+            className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+
+        {/* Live Progress & Pipeline Stepper */}
+        <div className="px-5 py-3.5 bg-[#0D131F] border-b border-[#1F2937] space-y-3">
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              {status === 'building' ? (
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+              ) : status === 'success' ? (
+                <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+              ) : (
+                <span className="w-2 h-2 rounded-full bg-red-400 shrink-0" />
+              )}
+              <span className="text-slate-200 font-medium truncate">
+                {currentStepLabel || (status === 'building' ? 'در حال اجرای پایپ‌لاین...' : 'پایان اجرا')}
+              </span>
+            </div>
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+              {displayPercent}%
+            </span>
+          </div>
+
+          <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-500 ${
+                status === 'success'
+                  ? 'bg-emerald-500'
+                  : status === 'failed'
+                    ? 'bg-red-500'
+                    : 'bg-gradient-to-l from-sky-400 to-amber-400'
+              }`}
+              style={{ width: `${displayPercent}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-5 gap-2">
+            {PIPELINE_STEPS.map((step, idx) => {
+              const isCompleted = status === 'success' || idx < activeStepIdx;
+              const isCurrent = status === 'building' && idx === activeStepIdx;
+              const isFailedHere = status === 'failed' && idx === activeStepIdx;
+              return (
+                <div
+                  key={step.id}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] transition-colors ${
+                    isCompleted
+                      ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                      : isFailedHere
+                        ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                        : isCurrent
+                          ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                          : 'bg-[#0B0F17] border-[#1F2937] text-slate-500'
+                  }`}
+                >
+                  {isCompleted ? (
+                    <Check className="w-3 h-3 shrink-0 text-emerald-400" />
+                  ) : isFailedHere ? (
+                    <X className="w-3 h-3 shrink-0 text-red-400" />
+                  ) : isCurrent ? (
+                    <Loader2 className="w-3 h-3 shrink-0 animate-spin text-amber-400" />
+                  ) : (
+                    <span className="w-2 h-2 rounded-full bg-slate-700 shrink-0" />
+                  )}
+                  <span className="truncate">{step.label}</span>
+                </div>
+              );
+            })}
+          </div>
         </div>
 
         {error && (
@@ -301,7 +446,6 @@ export function DeploymentDrawer({
             {error}
           </div>
         )}
-
         <pre className="p-5 bg-[#0B0F17] text-xs font-mono text-slate-200 overflow-auto flex-1 whitespace-pre-wrap leading-relaxed">
           {logs || 'در انتظار خروجی پایپ‌لاین...'}
           <div ref={logEndRef} />
@@ -332,6 +476,10 @@ export function ProjectsPage({
 }: ProjectsPageProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'building' | 'error'>('all');
+  const hasBuildingProject =
+    projects.some((p) => p.status === 'building') ||
+    deployments.some((d) => d.status === 'building');
+  const liveNowMs = useLiveNow(hasBuildingProject);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -888,19 +1036,31 @@ export function ProjectsPage({
           <div className="divide-y divide-[#1F2937]">
             {filtered.map((p) => {
               const latestDep = deployments.find((d) => d.project_id === p.id);
+              const isProjectBuilding = p.status === 'building' || latestDep?.status === 'building';
+              const activeDepElapsedSec = latestDep
+                ? getElapsedSeconds(
+                    latestDep.started_at,
+                    isProjectBuilding ? null : latestDep.finished_at,
+                    liveNowMs,
+                  )
+                : 0;
+              const activePercent = Math.max(5, Math.min(99, latestDep?.progress_percent ?? 10));
+              const activeLastLine = latestDep
+                ? extractLastLogLine(latestDep.logs, latestDep.last_log_line)
+                : '';
               const statusText =
-                p.status === 'running'
-                  ? 'در حال اجرا'
-                  : p.status === 'building'
-                    ? 'در حال بیلد'
+                isProjectBuilding
+                  ? 'در حال بیلد'
+                  : p.status === 'running'
+                    ? 'در حال اجرا'
                     : p.status === 'error'
                       ? 'خطای دیپلوی'
                       : 'آماده اولین دیپلوی';
               const statusClass =
-                p.status === 'running'
-                  ? 'text-emerald-400'
-                  : p.status === 'building'
-                    ? 'text-amber-400'
+                isProjectBuilding
+                  ? 'text-amber-400'
+                  : p.status === 'running'
+                    ? 'text-emerald-400'
                     : p.status === 'error'
                       ? 'text-red-400'
                       : 'text-slate-400';
@@ -908,12 +1068,23 @@ export function ProjectsPage({
               return (
                 <div
                   key={p.id}
-                  className="p-5 hover:bg-slate-800/20 transition-colors flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  className="p-5 hover:bg-slate-800/20 transition-colors space-y-3"
                 >
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex items-center gap-3 flex-wrap">
                       <h3 className="text-sm font-semibold text-slate-100">{p.name}</h3>
-                      <span className={`text-xs font-medium ${statusClass}`}>{statusText}</span>
+                      <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusClass}`}>
+                        {isProjectBuilding && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {statusText}
+                      </span>
+                      {isProjectBuilding && latestDep && (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30">
+                          <Clock className="w-3 h-3" />
+                          <span>{formatElapsedClock(activeDepElapsedSec)}</span>
+                          <span className="font-sans">({formatElapsedPersian(activeDepElapsedSec)})</span>
+                        </span>
+                      )}
                       <span
                         className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
                           p.deployStrategy === 'github_actions'
@@ -974,6 +1145,15 @@ export function ProjectsPage({
                           <span>·</span>
                           <span className="text-sky-400">
                             شبکه خصوصی: {p.networks.map((n) => n.name).join('، ')}
+                          </span>
+                        </>
+                      )}
+                      {!isProjectBuilding && latestDep?.finished_at && (
+                        <>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-1 tabular-nums text-slate-400">
+                            <Clock className="w-3 h-3" />
+                            مدت آخرین دیپلوی: {formatElapsedPersian(activeDepElapsedSec)}
                           </span>
                         </>
                       )}
@@ -1039,6 +1219,42 @@ export function ProjectsPage({
                       </button>
                     )}
                   </div>
+                </div>
+                {isProjectBuilding && latestDep && (
+                  <div className="bg-[#0B0F17] border border-amber-500/25 rounded-lg p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                        <span className="text-slate-200 font-medium truncate">
+                          {latestDep.current_step_label || 'در حال اجرای پایپ‌لاین دیپلوی...'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="text-[11px] font-mono tabular-nums text-amber-300">
+                          {activePercent}% · {formatElapsedPersian(activeDepElapsedSec)} گذشته
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onInspectDeployment(latestDep.id)}
+                          className="text-[11px] text-sky-400 hover:text-sky-300 font-medium cursor-pointer"
+                        >
+                          مشاهده زنده
+                        </button>
+                      </div>
+                    </div>
+                    <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-l from-sky-400 to-amber-400 rounded-full transition-all duration-500"
+                        style={{ width: `${activePercent}%` }}
+                      />
+                    </div>
+                    {activeLastLine && (
+                      <div className="text-[11px] font-mono text-slate-400 truncate" dir="ltr">
+                        {activeLastLine}
+                      </div>
+                    )}
+                  </div>
+                )}
                 </div>
               );
             })}

@@ -26,8 +26,141 @@ import {
 } from './github.ts';
 import { resolveGitHubTokenForRepo } from './githubApp.ts';
 
+export interface DeployProgressEvent {
+  current_step: string;
+  current_step_label: string;
+  progress_percent: number;
+  last_log_line: string;
+}
+
 export const deployLogBus = new EventEmitter();
 const activeBuilds = new Set<string>();
+const progressState = new Map<
+  string,
+  { step: string; label: string; percent: number; lastLine: string; lastFlushMs: number }
+>();
+
+function setDeployProgress(
+  deploymentId: string,
+  step: string,
+  label: string,
+  percent: number,
+  lastLine?: string,
+  forceFlush = true,
+): void {
+  const prev = progressState.get(deploymentId);
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const finalLine = lastLine !== undefined ? lastLine.slice(0, 240) : (prev?.lastLine ?? "");
+  const now = Date.now();
+  const shouldFlush = forceFlush || !prev || now - prev.lastFlushMs >= 1000;
+
+  progressState.set(deploymentId, {
+    step,
+    label,
+    percent: clamped,
+    lastLine: finalLine,
+    lastFlushMs: shouldFlush ? now : (prev?.lastFlushMs ?? now),
+  });
+
+  if (shouldFlush) {
+    db.prepare(
+      "UPDATE deployments SET current_step = ?, current_step_label = ?, progress_percent = ?, last_log_line = ? WHERE id = ?",
+    ).run(step, label, clamped, finalLine, deploymentId);
+  }
+
+  const payload: DeployProgressEvent = {
+    current_step: step,
+    current_step_label: label,
+    progress_percent: clamped,
+    last_log_line: finalLine,
+  };
+  deployLogBus.emit(`progress:${deploymentId}`, payload);
+}
+
+function inferProgressFromLogLine(deploymentId: string, cleanLine: string): void {
+  const cur = progressState.get(deploymentId);
+  if (!cur) return;
+
+  let nextStep = cur.step;
+  let nextLabel = cur.label;
+  let nextPercent = cur.percent;
+  let stageChanged = false;
+
+  // Classic docker builder: "Step 12/39 : ..."
+  const classicStep = cleanLine.match(/^Step\s+(\d+)\/(\d+)\s*:/i);
+  if (classicStep) {
+    const stepNum = Number(classicStep[1]);
+    const total = Math.max(1, Number(classicStep[2]));
+    const mapped = 26 + Math.round((stepNum / total) * 46);
+    nextStep = "build";
+    nextLabel = `بیلد داکر · مرحله ${stepNum} از ${total}`;
+    nextPercent = Math.max(cur.percent, Math.min(73, mapped));
+    stageChanged = true;
+  }
+
+  // BuildKit step: "#14 [api builder 8/12] RUN ..."
+  const buildkitStep = cleanLine.match(/^#\d+\s+\[([^\]]+?)\s+(\d+)\/(\d+)\]/);
+  if (!stageChanged && buildkitStep) {
+    const targetName = buildkitStep[1].trim().split(/\s+/)[0] || "docker";
+    const stepNum = Number(buildkitStep[2]);
+    const total = Math.max(1, Number(buildkitStep[3]));
+    const mapped = 26 + Math.round((stepNum / total) * 46);
+    nextStep = "build";
+    nextLabel = `بیلد ${targetName} · مرحله ${stepNum} از ${total}`;
+    nextPercent = Math.max(cur.percent, Math.min(73, mapped));
+    stageChanged = true;
+  }
+
+  // Docker compose image building/built
+  const imgBuilding = cleanLine.match(/Image\s+(\S+)\s+Building/i);
+  if (!stageChanged && imgBuilding) {
+    const shortName = imgBuilding[1].split("-").slice(-1)[0] || imgBuilding[1];
+    nextStep = "build";
+    nextLabel = `در حال ساخت ایمیج ${shortName}...`;
+    nextPercent = Math.max(cur.percent, 34);
+    stageChanged = true;
+  }
+  const imgBuilt = cleanLine.match(/Image\s+(\S+)\s+Built/i);
+  if (!stageChanged && imgBuilt) {
+    const shortName = imgBuilt[1].split("-").slice(-1)[0] || imgBuilt[1];
+    nextStep = "build";
+    nextLabel = `ایمیج ${shortName} آماده شد`;
+    nextPercent = Math.max(cur.percent, Math.min(74, cur.percent + 10));
+    stageChanged = true;
+  }
+
+  // Docker pull layers
+  if (!stageChanged && /\b(Pulling|Downloading|Extracting)\b/i.test(cleanLine)) {
+    nextStep = "build";
+    nextLabel = "در حال دریافت لایه‌های ایمیج...";
+    nextPercent = Math.max(cur.percent, Math.min(68, cur.percent + 2));
+  }
+
+  // Docker compose container lifecycle
+  const containerMatch = cleanLine.match(/Container\s+(\S+)\s+(Creating|Created|Starting|Started|Waiting|Healthy)/i);
+  if (!stageChanged && containerMatch) {
+    const rawName = containerMatch[1];
+    const shortName = rawName.replace(/^sokkan-/, "");
+    const action = containerMatch[2].toLowerCase();
+    nextStep = "deploy";
+    stageChanged = true;
+    if (action === "creating" || action === "created") {
+      nextLabel = `ساخت کانتینر ${shortName}...`;
+      nextPercent = Math.max(cur.percent, 77);
+    } else if (action === "starting" || action === "started") {
+      nextLabel = `راه‌اندازی کانتینر ${shortName}...`;
+      nextPercent = Math.max(cur.percent, 82);
+    } else if (action === "waiting") {
+      nextLabel = `انتظار برای سلامت سرویس (Healthcheck): ${shortName}...`;
+      nextPercent = Math.max(cur.percent, 86);
+    } else if (action === "healthy") {
+      nextLabel = `سرویس ${shortName} سالم و آماده شد`;
+      nextPercent = Math.max(cur.percent, 90);
+    }
+  }
+
+  setDeployProgress(deploymentId, nextStep, nextLabel, nextPercent, cleanLine, stageChanged);
+}
 
 function sanitizeSlug(slug: string): string {
   if (!/^[a-z0-9-]+$/.test(slug)) {
@@ -86,9 +219,13 @@ function scrubSecrets(text: string, secrets: string[]): string {
 
 function appendDeployLog(deploymentId: string, line: string, secretsToMask: string[] = []): void {
   const safeLine = secretsToMask.length > 0 ? scrubSecrets(line, secretsToMask) : line;
+  const trimmed = safeLine.trim();
   const stamped = `[${new Date().toISOString().slice(11, 19)}] ${safeLine}\n`;
   db.prepare('UPDATE deployments SET logs = logs || ? WHERE id = ?').run(stamped, deploymentId);
   deployLogBus.emit(`log:${deploymentId}`, stamped);
+  if (trimmed) {
+    inferProgressFromLogLine(deploymentId, trimmed);
+  }
 }
 
 function runCommandSafe(
@@ -208,8 +345,8 @@ export async function triggerDeployment(
   const now = new Date().toISOString();
 
   db.prepare(
-    `INSERT INTO deployments (id, project_id, trigger_type, status, commit_sha, commit_message, logs, started_at, execution_mode)
-     VALUES (?, ?, ?, 'building', ?, ?, '', ?, ?)`,
+    `INSERT INTO deployments (id, project_id, trigger_type, status, commit_sha, commit_message, logs, started_at, execution_mode, current_step, current_step_label, progress_percent, last_log_line)
+     VALUES (?, ?, ?, 'building', ?, ?, '', ?, ?, 'git', 'شروع پایپ‌لاین دیپلوی...', 5, '')`,
   ).run(
     deploymentId,
     project.id,
@@ -231,6 +368,7 @@ export async function triggerDeployment(
   // Execute pipeline asynchronously so API responds immediately with deploymentId
   void executePipeline(project, deploymentId, executionMode).finally(() => {
     activeBuilds.delete(project.id);
+    progressState.delete(deploymentId);
   });
 
   return db.prepare('SELECT * FROM deployments WHERE id = ?').get(deploymentId) as DeploymentRow;
@@ -246,6 +384,7 @@ async function executePipeline(
   const envMap = parseEnvVarsJson(decryptSecret(project.env_vars_enc));
 
   try {
+    setDeployProgress(deploymentId, 'git', 'بررسی اتصال و آخرین کامیت گیتهاب...', 8);
     appendDeployLog(deploymentId, `شروع پایپ‌لاین برای «${project.name}» (${project.slug})`);
     const { owner, repo, canonicalUrl } = parseGitHubRepoUrl(project.repo_url);
     const resolvedAuth = await resolveGitHubTokenForRepo(
@@ -295,6 +434,7 @@ async function executePipeline(
         privateNets.length > 0 ? privateNets.map((n) => n.docker_name) : [defaultNet];
       const containerName = `sokkan-${project.slug}`;
       if (deployStrategy === 'github_actions') {
+      setDeployProgress(deploymentId, 'build', 'دریافت ایمیج‌های آماده از GHCR...', 35);
         if (project.build_mode === 'compose') {
           const cf = project.actions_compose_file.trim() || 'docker-compose.ghcr.yml';
           appendDeployLog(
@@ -344,6 +484,7 @@ async function executePipeline(
         doneAt,
         project.id,
       );
+      setDeployProgress(deploymentId, 'done', 'دیپلوی با موفقیت انجام شد', 100);
       appendDeployLog(deploymentId, 'پیش‌نمایش پایپ‌لاین با موفقیت کامل شد.');
       deployLogBus.emit(`done:${deploymentId}`, 'success');
       return;
@@ -354,6 +495,7 @@ async function executePipeline(
     const gitAuthArgs = buildGitAuthArgs(token);
     const secretsToMask = token ? [token, Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64')] : [];
 
+    setDeployProgress(deploymentId, 'git', `دریافت سورس‌کد از شاخه ${branch}...`, 15);
     if (!fs.existsSync(path.join(workspaceDir, '.git'))) {
       appendDeployLog(deploymentId, `کلون کردن مخزن در ${workspaceDir}...`, secretsToMask);
       if (fs.existsSync(workspaceDir)) {
@@ -406,6 +548,7 @@ async function executePipeline(
       }
     }
 
+    setDeployProgress(deploymentId, 'env', 'آماده‌سازی متغیرهای محیطی و شبکه داکر...', 22);
     // Write project .env file securely inside workspace without literal JSON quotes (Docker --env-file does not unquote values)
     const envFilePath = path.join(workspaceDir, '.env');
     const validEnvEntries = Object.entries(envMap).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
@@ -484,6 +627,7 @@ async function executePipeline(
         if (pullCode !== 0) {
           throw new Error(`دریافت ایمیج‌های آماده (docker compose pull) ناموفق بود (کد ${pullCode}).`);
         }
+        setDeployProgress(deploymentId, 'deploy', `راه‌اندازی سرویس‌ها (${composeFile})...`, 76);
         appendDeployLog(deploymentId, `اجرای سرویس‌ها بدون بیلد محلی (${composeFile})...`);
         const upCode = await runCommandSafe(
           'docker',
@@ -513,7 +657,9 @@ async function executePipeline(
           throw new Error(`دریافت ایمیج ${imageRef} ناموفق بود (کد ${pullCode}).`);
         }
 
-        appendDeployLog(deploymentId, `جایگزینی کانتینر ${containerName} روی شبکه ${primaryNet}...`);
+        setDeployProgress(deploymentId, 'deploy', `راه‌اندازی کانتینر ${containerName}...`, 78);
+        setDeployProgress(deploymentId, 'deploy', `راه‌اندازی کانتینر ${containerName}...`, 78);
+      appendDeployLog(deploymentId, `جایگزینی کانتینر ${containerName} روی شبکه ${primaryNet}...`);
         await runCommandSafe('docker', ['rm', '-f', containerName], workspaceDir, deploymentId).catch(
           () => 0,
         );
@@ -557,6 +703,7 @@ async function executePipeline(
         project.build_file_path,
         'docker-compose.yml',
       );
+      setDeployProgress(deploymentId, 'build', `ساخت و اجرای سرویس‌ها با BuildKit (${composeFile})...`, 30);
       appendDeployLog(deploymentId, `اجرای docker compose (BuildKit) با فایل ${composeFile}...`);
       const upCode = await runCommandSafe(
         'docker',
@@ -585,6 +732,7 @@ async function executePipeline(
       }
 
       const imageTag = `${containerName}:latest`;
+      setDeployProgress(deploymentId, 'build', `ساخت ایمیج داکر ${imageTag} با BuildKit...`, 30);
       appendDeployLog(deploymentId, `ساخت ایمیج داکر ${imageTag} با BuildKit...`);
       const buildCode = await runCommandSafe(
         'docker',
@@ -638,11 +786,13 @@ async function executePipeline(
     }
 
     if (project.caddy_enabled === 1 && project.domain.trim()) {
+      setDeployProgress(deploymentId, 'caddy', `همگام‌سازی دامنه ${project.domain} در Caddy...`, 94);
       appendDeployLog(deploymentId, `همگام‌سازی دامنه ${project.domain} و Reload کردن Caddy...`);
       await syncProjectsToCaddyfile(`دیپلوی خودکار ${project.slug}`);
     }
 
     const doneAt = new Date().toISOString();
+    setDeployProgress(deploymentId, 'done', 'دیپلوی با موفقیت انجام شد', 100);
     db.prepare('UPDATE deployments SET status = ?, finished_at = ? WHERE id = ?').run(
       'success',
       doneAt,
@@ -666,6 +816,8 @@ async function executePipeline(
     const errMsg = token ? scrubSecrets(rawMsg, [token]) : rawMsg;
     appendDeployLog(deploymentId, `خطا: ${errMsg}`, token ? [token] : []);
     const doneAt = new Date().toISOString();
+    const failedPercent = progressState.get(deploymentId)?.percent ?? 0;
+    setDeployProgress(deploymentId, 'failed', 'دیپلوی با خطا متوقف شد', failedPercent);
     db.prepare('UPDATE deployments SET status = ?, finished_at = ? WHERE id = ?').run(
       'failed',
       doneAt,

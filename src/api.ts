@@ -41,12 +41,28 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
   return data as T;
 }
 
+export interface DeployStreamProgress {
+  current_step: string;
+  current_step_label: string;
+  progress_percent: number;
+  last_log_line?: string;
+}
+
+export interface DeployStreamDone {
+  status: string;
+  finished_at?: string | null;
+  current_step?: string;
+  current_step_label?: string;
+  progress_percent?: number;
+}
+
 export function streamDeploymentLogs(
   deploymentId: string,
   callbacks: {
-    onInit: (logs: string, status: string) => void;
+    onInit: (logs: string, status: string, meta?: DeployStreamProgress & { started_at?: string; finished_at?: string | null }) => void;
     onChunk: (chunk: string) => void;
-    onDone: (status: string) => void;
+    onProgress?: (progress: DeployStreamProgress) => void;
+    onDone: (status: string, meta?: DeployStreamDone) => void;
     onError: (err: string) => void;
   },
 ): () => void {
@@ -92,13 +108,34 @@ export function streamDeploymentLogs(
           }
           if (!dataLine) continue;
           try {
-            const parsed = JSON.parse(dataLine) as Record<string, string>;
+            const parsed = JSON.parse(dataLine) as Record<string, unknown>;
             if (eventName === 'init') {
-              callbacks.onInit(parsed.logs ?? '', parsed.status ?? 'building');
+              callbacks.onInit(String(parsed.logs ?? ''), String(parsed.status ?? 'building'), {
+                current_step: String(parsed.current_step ?? ''),
+                current_step_label: String(parsed.current_step_label ?? ''),
+                progress_percent: Number(parsed.progress_percent ?? 0),
+                last_log_line: String(parsed.last_log_line ?? ''),
+                started_at: parsed.started_at ? String(parsed.started_at) : undefined,
+                finished_at: parsed.finished_at ? String(parsed.finished_at) : null,
+              });
             } else if (eventName === 'log') {
-              callbacks.onChunk(parsed.chunk ?? '');
+              callbacks.onChunk(String(parsed.chunk ?? ''));
+            } else if (eventName === 'progress') {
+              callbacks.onProgress?.({
+                current_step: String(parsed.current_step ?? ''),
+                current_step_label: String(parsed.current_step_label ?? ''),
+                progress_percent: Number(parsed.progress_percent ?? 0),
+                last_log_line: parsed.last_log_line ? String(parsed.last_log_line) : undefined,
+              });
             } else if (eventName === 'done') {
-              callbacks.onDone(parsed.status ?? 'success');
+              const st = String(parsed.status ?? 'success');
+              callbacks.onDone(st, {
+                status: st,
+                finished_at: parsed.finished_at ? String(parsed.finished_at) : null,
+                current_step: parsed.current_step ? String(parsed.current_step) : undefined,
+                current_step_label: parsed.current_step_label ? String(parsed.current_step_label) : undefined,
+                progress_percent: parsed.progress_percent !== undefined ? Number(parsed.progress_percent) : undefined,
+              });
             }
           } catch {
             // Ignore malformed SSE frame

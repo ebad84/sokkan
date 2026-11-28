@@ -5,6 +5,7 @@ import {
   ArrowUpLeft,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   Database,
@@ -12,10 +13,18 @@ import {
   GitCommitHorizontal,
   HardDrive,
   Info,
+  Loader2,
   RefreshCw,
   Server,
   Terminal,
 } from 'lucide-react';
+import {
+  extractLastLogLine,
+  formatElapsedClock,
+  formatElapsedPersian,
+  getElapsedSeconds,
+  useLiveNow,
+} from '../lib/deployProgress';
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiFetch } from '../api';
 import type {
@@ -164,6 +173,8 @@ export function OverviewPage({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateErr, setUpdateErr] = useState('');
+  const activeDeployments = deployments.filter((d) => d.status === 'building');
+  const liveNowMs = useLiveNow(activeDeployments.length > 0);
   const [copiedCmd, setCopiedCmd] = useState<'primary' | 'fallback' | null>(null);
 
   useEffect(() => {
@@ -742,73 +753,156 @@ export function OverviewPage({
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-right">
-              <thead className="bg-[#0B0F17] text-slate-400 border-b border-[#1F2937]">
-                <tr>
-                  <th className="py-3 px-4 font-medium">پروژه</th>
-                  <th className="py-3 px-4 font-medium">محرک</th>
-                  <th className="py-3 px-4 font-medium">کامیت</th>
-                  <th className="py-3 px-4 font-medium">وضعیت</th>
-                  <th className="py-3 px-4 font-medium">زمان شروع</th>
-                  <th className="py-3 px-4 font-medium text-left">لاگ</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#1F2937]">
-                {deployments.slice(0, 8).map((dep) => {
+          <div>
+            {activeDeployments.length > 0 && (
+              <div className="p-4 bg-[#0D131F] border-b border-[#1F2937] space-y-2.5">
+                {activeDeployments.map((dep) => {
                   const proj = projectMap.get(dep.project_id);
-                  const statusLabel =
-                    dep.status === 'success'
-                      ? 'موفق'
-                      : dep.status === 'failed'
-                        ? 'ناموفق'
-                        : 'در حال ساخت';
-                  const statusColor =
-                    dep.status === 'success'
-                      ? 'text-emerald-400'
-                      : dep.status === 'failed'
-                        ? 'text-red-400'
-                        : 'text-amber-400';
-
+                  const elapsedSec = getElapsedSeconds(dep.started_at, null, liveNowMs);
+                  const pct = Math.max(5, Math.min(99, dep.progress_percent ?? 10));
+                  const lastLine = extractLastLogLine(dep.logs, dep.last_log_line);
                   return (
-                    <tr key={dep.id} className="hover:bg-slate-800/30 transition-colors">
-                      <td className="py-3 px-4 font-medium text-slate-100">
-                        {proj ? proj.name : dep.project_id}
-                      </td>
-                      <td className="py-3 px-4 text-slate-400">
-                        {dep.trigger_type === 'webhook'
-                          ? 'Webhook گیتهاب'
-                          : dep.trigger_type === 'polling'
-                            ? 'بررسی دوره‌ای'
-                            : 'اجرای دستی'}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-300 tabular-nums">
-                        {dep.commit_sha ? dep.commit_sha.slice(0, 7) : '—'}
-                      </td>
-                      <td className={`py-3 px-4 font-medium ${statusColor}`}>
-                        <span className="inline-flex items-center gap-1.5">
-                          {dep.status === 'success' && <CheckCircle2 className="w-3.5 h-3.5" />}
-                          {statusLabel}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-400 tabular-nums">
-                        {new Date(dep.started_at).toLocaleString('fa-IR')}
-                      </td>
-                      <td className="py-3 px-4 text-left">
-                        <button
-                          type="button"
-                          onClick={() => onInspectDeployment(dep.id)}
-                          className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 cursor-pointer whitespace-nowrap"
-                        >
-                          <Terminal className="w-3.5 h-3.5" />
-                          مشاهده لاگ
-                        </button>
-                      </td>
-                    </tr>
+                    <div
+                      key={dep.id}
+                      className="bg-[#0B0F17] border border-amber-500/25 rounded-lg p-3.5 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" />
+                          <span className="font-semibold text-slate-100">
+                            {proj ? proj.name : dep.project_id}
+                          </span>
+                          <span className="text-slate-500">·</span>
+                          <span className="text-amber-300 truncate">
+                            {dep.current_step_label || 'در حال اجرای پایپ‌لاین...'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-[11px] text-amber-300">
+                            <Clock className="w-3 h-3" />
+                            {formatElapsedClock(elapsedSec)} ({formatElapsedPersian(elapsedSec)}) · {pct}%
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onInspectDeployment(dep.id)}
+                            className="text-[11px] text-sky-400 hover:text-sky-300 font-medium cursor-pointer"
+                          >
+                            لاگ زنده
+                          </button>
+                        </div>
+                      </div>
+                      <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-l from-sky-400 to-amber-400 rounded-full transition-all duration-500"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      {lastLine && (
+                        <div className="text-[11px] font-mono text-slate-400 truncate" dir="ltr">
+                          {lastLine}
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
-              </tbody>
-            </table>
+              </div>
+            )}
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-[#0B0F17] text-slate-400 border-b border-[#1F2937]">
+                  <tr>
+                    <th className="py-3 px-4 font-medium">پروژه</th>
+                    <th className="py-3 px-4 font-medium">محرک</th>
+                    <th className="py-3 px-4 font-medium">کامیت</th>
+                    <th className="py-3 px-4 font-medium">وضعیت و پیشرفت</th>
+                    <th className="py-3 px-4 font-medium">مدت اجرا</th>
+                    <th className="py-3 px-4 font-medium">زمان شروع</th>
+                    <th className="py-3 px-4 font-medium text-left">لاگ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1F2937]">
+                  {deployments.slice(0, 8).map((dep) => {
+                    const proj = projectMap.get(dep.project_id);
+                    const isBuilding = dep.status === 'building';
+                    const elapsedSec = getElapsedSeconds(
+                      dep.started_at,
+                      isBuilding ? null : dep.finished_at,
+                      liveNowMs,
+                    );
+                    const statusLabel =
+                      dep.status === 'success'
+                        ? 'موفق'
+                        : dep.status === 'failed'
+                          ? 'ناموفق'
+                          : 'در حال ساخت';
+                    const statusColor =
+                      dep.status === 'success'
+                        ? 'text-emerald-400'
+                        : dep.status === 'failed'
+                          ? 'text-red-400'
+                          : 'text-amber-400';
+
+                    return (
+                      <tr key={dep.id} className="hover:bg-slate-800/30 transition-colors">
+                        <td className="py-3 px-4 font-medium text-slate-100">
+                          {proj ? proj.name : dep.project_id}
+                        </td>
+                        <td className="py-3 px-4 text-slate-400">
+                          {dep.trigger_type === 'webhook'
+                            ? 'Webhook گیتهاب'
+                            : dep.trigger_type === 'polling'
+                              ? 'بررسی دوره‌ای'
+                              : 'اجرای دستی'}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-300 tabular-nums">
+                          {dep.commit_sha ? dep.commit_sha.slice(0, 7) : '—'}
+                        </td>
+                        <td className={`py-3 px-4 font-medium ${statusColor}`}>
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1.5">
+                              {dep.status === 'success' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                              {isBuilding && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              {statusLabel}
+                              {isBuilding && dep.progress_percent ? ` (${dep.progress_percent}%)` : ''}
+                            </span>
+                            {isBuilding && dep.current_step_label && (
+                              <div className="text-[11px] font-normal text-slate-400 max-w-[240px] truncate">
+                                {dep.current_step_label}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
+                          {isBuilding ? (
+                            <span className="inline-flex items-center gap-1 text-amber-300">
+                              <Clock className="w-3 h-3" />
+                              {formatElapsedClock(elapsedSec)} · {formatElapsedPersian(elapsedSec)}
+                            </span>
+                          ) : dep.finished_at ? (
+                            <span className="text-slate-300">{formatElapsedPersian(elapsedSec)}</span>
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-400 tabular-nums">
+                          {new Date(dep.started_at).toLocaleString('fa-IR')}
+                        </td>
+                        <td className="py-3 px-4 text-left">
+                          <button
+                            type="button"
+                            onClick={() => onInspectDeployment(dep.id)}
+                            className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 cursor-pointer whitespace-nowrap"
+                          >
+                            <Terminal className="w-3.5 h-3.5" />
+                            مشاهده لاگ
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

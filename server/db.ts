@@ -166,7 +166,7 @@ db.exec(`
   );
 `);
 
-function ensureColumn(tableName: 'projects' | 'services', columnName: string, columnSql: string): void {
+function ensureColumn(tableName: 'projects' | 'services' | 'deployments', columnName: string, columnSql: string): void {
   const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === columnName)) {
     db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnSql}`);
@@ -181,6 +181,10 @@ ensureColumn('projects', 'actions_compose_file', "actions_compose_file TEXT NOT 
 ensureColumn('projects', 'github_installation_id', 'github_installation_id INTEGER NOT NULL DEFAULT 0');
 ensureColumn('services', 'owner_user_id', "owner_user_id TEXT NOT NULL DEFAULT 'usr_admin'");
 ensureColumn('services', 'private_network_id', 'private_network_id TEXT');
+ensureColumn('deployments', 'current_step', "current_step TEXT NOT NULL DEFAULT ''");
+ensureColumn('deployments', 'current_step_label', "current_step_label TEXT NOT NULL DEFAULT ''");
+ensureColumn('deployments', 'progress_percent', 'progress_percent INTEGER NOT NULL DEFAULT 0');
+ensureColumn('deployments', 'last_log_line', "last_log_line TEXT NOT NULL DEFAULT ''");
 
 export const DEFAULT_CADDYFILE = `{
   email admin@example.com
@@ -363,6 +367,10 @@ export interface DeploymentRow {
   started_at: string;
   finished_at: string | null;
   execution_mode: string;
+  current_step: string;
+  current_step_label: string;
+  progress_percent: number;
+  last_log_line: string;
 }
 
 export interface CaddySnapshotRow {

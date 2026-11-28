@@ -131,6 +131,33 @@ export default function App() {
     }
   }, [authStatus?.authenticated, loadDashboardData]);
 
+  const hasActiveDeployment = useMemo(
+    () =>
+      projects.some((p) => p.status === 'building') ||
+      deployments.some((d) => d.status === 'building'),
+    [projects, deployments],
+  );
+
+  useEffect(() => {
+    if (!authStatus?.authenticated || !hasActiveDeployment) return;
+    const poll = async () => {
+      try {
+        const [projs, deps] = await Promise.all([
+          apiFetch<Project[]>('/api/projects'),
+          apiFetch<Deployment[]>('/api/deployments'),
+        ]);
+        setProjects(projs);
+        setDeployments(deps);
+      } catch {
+        // Keep current view resilient during transient polling errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [authStatus?.authenticated, hasActiveDeployment]);
+
   useEffect(() => {
     if (authStatus?.authenticated && !isAdmin) {
       if (activeTab === 'caddy' || activeTab === 'provisioning' || activeTab === 'users') {

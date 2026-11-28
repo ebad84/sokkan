@@ -316,6 +316,10 @@ export interface Deployment {
   started_at: string;
   finished_at: string | null;
   execution_mode: 'vps' | 'sandbox';
+  current_step?: string;
+  current_step_label?: string;
+  progress_percent?: number;
+  last_log_line?: string;
 }
 
 export interface DockerContainer {

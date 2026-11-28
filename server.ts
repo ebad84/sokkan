@@ -2358,12 +2358,29 @@ app.get('/api/deployments/:id/stream', requireAuth, (req: AuthenticatedRequest, 
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  if (row.logs) {
-    res.write(`event: init\ndata: ${JSON.stringify({ logs: row.logs, status: row.status })}\n\n`);
-  }
+  res.write(
+    `event: init\ndata: ${JSON.stringify({
+      logs: row.logs || "",
+      status: row.status,
+      started_at: row.started_at,
+      finished_at: row.finished_at,
+      current_step: row.current_step || "",
+      current_step_label: row.current_step_label || "",
+      progress_percent: row.progress_percent ?? 0,
+      last_log_line: row.last_log_line || "",
+    })}\n\n`,
+  );
 
   if (row.status === 'success' || row.status === 'failed') {
-    res.write(`event: done\ndata: ${JSON.stringify({ status: row.status })}\n\n`);
+    res.write(
+      `event: done\ndata: ${JSON.stringify({
+        status: row.status,
+        finished_at: row.finished_at,
+        current_step: row.current_step || (row.status === "success" ? "done" : "failed"),
+        current_step_label: row.current_step_label || "",
+        progress_percent: row.status === "success" ? 100 : (row.progress_percent ?? 0),
+      })}\n\n`,
+    );
     res.end();
     return;
   }
@@ -2371,17 +2388,35 @@ app.get('/api/deployments/:id/stream', requireAuth, (req: AuthenticatedRequest, 
   const onLog = (chunk: string) => {
     res.write(`event: log\ndata: ${JSON.stringify({ chunk })}\n\n`);
   };
+  const onProgress = (progress: Record<string, unknown>) => {
+    res.write(`event: progress\ndata: ${JSON.stringify(progress)}\n\n`);
+  };
   const onDone = (status: string) => {
-    res.write(`event: done\ndata: ${JSON.stringify({ status })}\n\n`);
+    const latest = db
+      .prepare("SELECT finished_at, current_step, current_step_label, progress_percent FROM deployments WHERE id = ?")
+      .get(id) as
+      | { finished_at: string | null; current_step: string; current_step_label: string; progress_percent: number }
+      | undefined;
+    res.write(
+      `event: done\ndata: ${JSON.stringify({
+        status,
+        finished_at: latest?.finished_at ?? new Date().toISOString(),
+        current_step: latest?.current_step ?? (status === "success" ? "done" : "failed"),
+        current_step_label: latest?.current_step_label ?? "",
+        progress_percent: status === "success" ? 100 : (latest?.progress_percent ?? 0),
+      })}\n\n`,
+    );
     cleanup();
     res.end();
   };
   const cleanup = () => {
     deployLogBus.off(`log:${id}`, onLog);
+    deployLogBus.off(`progress:${id}`, onProgress);
     deployLogBus.off(`done:${id}`, onDone);
   };
 
   deployLogBus.on(`log:${id}`, onLog);
+  deployLogBus.on(`progress:${id}`, onProgress);
   deployLogBus.on(`done:${id}`, onDone);
   req.on('close', cleanup);
 });
