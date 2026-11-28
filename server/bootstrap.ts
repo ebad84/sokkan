@@ -55,6 +55,8 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 sudo systemctl enable --now docker
 HUB_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || echo "000")
+GHCR_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || echo "000")
+GHCR_MIRROR_VAL=""
 if [ "\$HUB_CODE" != "401" ]; then
   sudo tee /etc/docker/daemon.json >/dev/null <<'JSON'
 {
@@ -64,6 +66,16 @@ if [ "\$HUB_CODE" != "401" ]; then
 }
 JSON
   sudo systemctl restart docker
+fi
+if [ "\$GHCR_CODE" != "401" ] && [ "\$GHCR_CODE" != "200" ]; then
+  GHCR_MIRROR_VAL="mirror-ghcr.pkg.shecan.ir"
+  sudo mkdir -p /etc/containerd/certs.d/ghcr.io
+  sudo tee /etc/containerd/certs.d/ghcr.io/hosts.toml >/dev/null <<'TOML'
+server = "https://ghcr.io"
+
+[host."https://mirror-ghcr.pkg.shecan.ir"]
+  capabilities = ["pull", "resolve"]
+TOML
 fi
 
 ${
@@ -96,6 +108,7 @@ DOCKER_NETWORK=\${DOCKER_NET}
 CADDYFILE_PATH=/etc/caddy/Caddyfile
 CADDY_ADMIN_URL=http://caddy:2019
 CADDY_CONTAINER_NAME=caddy
+GHCR_MIRROR=\${GHCR_MIRROR_VAL}
 EOF
   chmod 600 "\${INSTALL_DIR}/.env"
 fi

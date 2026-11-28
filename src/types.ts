@@ -216,6 +216,7 @@ export interface Project {
   deployStrategy: 'local' | 'github_actions';
   ghcrImage: string;
   actionsComposeFile: string;
+  useGhcrMirror?: boolean;
   buildFilePath: string;
   dockerfileContext: string;
   containerPort: number;

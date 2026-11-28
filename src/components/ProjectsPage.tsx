@@ -509,6 +509,7 @@ export function ProjectsPage({
   const [deployStrategy, setDeployStrategy] = useState<'local' | 'github_actions'>('local');
   const [ghcrImage, setGhcrImage] = useState('');
   const [actionsComposeFile, setActionsComposeFile] = useState('docker-compose.ghcr.yml');
+  const [useGhcrMirror, setUseGhcrMirror] = useState(false);
   const [buildFilePath, setBuildFilePath] = useState('Dockerfile');
   const [containerPort, setContainerPort] = useState(3000);
   const [domain, setDomain] = useState('');
@@ -535,6 +536,7 @@ export function ProjectsPage({
   const [editDeployStrategy, setEditDeployStrategy] = useState<'local' | 'github_actions'>('local');
   const [editGhcrImage, setEditGhcrImage] = useState('');
   const [editActionsComposeFile, setEditActionsComposeFile] = useState('');
+  const [editUseGhcrMirror, setEditUseGhcrMirror] = useState(false);
   const [editGithubToken, setEditGithubToken] = useState('');
   const [editPrivateNetworkId, setEditPrivateNetworkId] = useState('');
   const [editPolling, setEditPolling] = useState(300);
@@ -684,6 +686,7 @@ export function ProjectsPage({
     setDeployStrategy('local');
     setGhcrImage('');
     setActionsComposeFile('docker-compose.ghcr.yml');
+    setUseGhcrMirror(false);
     setBuildFilePath('Dockerfile');
     setContainerPort(3000);
     setDomain('');
@@ -724,6 +727,7 @@ export function ProjectsPage({
             deployStrategy,
             ghcrImage,
             actionsComposeFile,
+            useGhcrMirror,
             buildFilePath,
             containerPort,
             domain,
@@ -794,6 +798,7 @@ export function ProjectsPage({
     setEditDeployStrategy(p.deployStrategy === 'github_actions' ? 'github_actions' : 'local');
     setEditGhcrImage(p.ghcrImage || '');
     setEditActionsComposeFile(p.actionsComposeFile || '');
+    setEditUseGhcrMirror(Boolean(p.useGhcrMirror));
     setEditGithubToken('');
     setEditPrivateNetworkId(p.privateNetworkId ?? '');
     setEditPolling(p.pollingIntervalSec);
@@ -837,6 +842,7 @@ export function ProjectsPage({
             deployStrategy: editDeployStrategy,
             ghcrImage: editGhcrImage,
             actionsComposeFile: editActionsComposeFile,
+            useGhcrMirror: editUseGhcrMirror,
             ...(editGithubToken.trim() ? { githubToken: editGithubToken.trim() } : {}),
             privateNetworkId: editPrivateNetworkId || null,
             pollingIntervalSec: editPolling,
@@ -1520,8 +1526,22 @@ export function ProjectsPage({
                         </p>
                       </div>
                     )}
+                    <label className="flex items-start gap-2.5 pt-1 text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={useGhcrMirror}
+                        onChange={(e) => setUseGhcrMirror(e.target.checked)}
+                        className="accent-violet-500 mt-0.5"
+                      />
+                      <span className="leading-relaxed">
+                        دریافت مستقیم از میرور شکن (<span className="font-mono text-violet-300">mirror-ghcr.pkg.shecan.ir</span>)
+                        <span className="block text-[11px] text-slate-400">
+                          مناسب سرورهای ایران برای ایمیج‌های عمومی GHCR بدون نیاز به فیلترشکن. اگر غیرفعال باشد، سکان ابتدا از ghcr.io می‌گیرد و در صورت خطا خودکار به میرور شکن سوئیچ می‌کند.
+                        </span>
+                      </span>
+                    </label>
                     <p className="text-[11px] text-slate-400">
-                      نکته: برای ایمیج‌های خصوصی در GHCR، توکن گیتهاب پروژه باید مجوز <span className="font-mono text-slate-200">read:packages</span> داشته باشد. بعد از ساخت پروژه، فایل آماده Workflow در بخش تنظیمات پروژه قابل کپی است.
+                      نکته: برای ایمیج‌های خصوصی در GHCR، توکن گیتهاب پروژه باید مجوز <span className="font-mono text-slate-200">read:packages</span> داشته باشد (میرور شکن فقط ایمیج‌های عمومی را پشتیبانی می‌کند). بعد از ساخت پروژه، فایل آماده Workflow در بخش تنظیمات پروژه قابل کپی است.
                     </p>
                   </div>
                 )}
@@ -1838,6 +1858,20 @@ export function ProjectsPage({
                         />
                       </div>
                     )}
+                    <label className="flex items-start gap-2.5 text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editUseGhcrMirror}
+                        onChange={(e) => setEditUseGhcrMirror(e.target.checked)}
+                        className="accent-violet-500 mt-0.5"
+                      />
+                      <span className="leading-relaxed">
+                        استفاده مستقیم از میرور شکن (<span className="font-mono text-violet-300">mirror-ghcr.pkg.shecan.ir</span>)
+                        <span className="block text-[11px] text-slate-400">
+                          فقط برای ایمیج‌های عمومی GHCR (بدون نیاز به docker login). در حالت غیرفعال، در صورت اختلال ghcr.io سکان به‌صورت خودکار روی میرور شکن fallback می‌زند.
+                        </span>
+                      </span>
+                    </label>
                     <div>
                       <label className="block text-slate-300 mb-1">
                         به‌روزرسانی توکن گیتهاب (اختیاری — برای Pull خصوصی از GHCR دسترسی read:packages لازم است)

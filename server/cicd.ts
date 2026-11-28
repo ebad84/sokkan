@@ -162,6 +162,36 @@ function inferProgressFromLogLine(deploymentId: string, cleanLine: string): void
   setDeployProgress(deploymentId, nextStep, nextLabel, nextPercent, cleanLine, stageChanged);
 }
 
+export const DEFAULT_GHCR_MIRROR = 'mirror-ghcr.pkg.shecan.ir';
+
+function getConfiguredGhcrMirror(): string {
+  const raw = (process.env.GHCR_MIRROR || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  if (raw && /^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/.test(raw)) {
+    return raw;
+  }
+  return DEFAULT_GHCR_MIRROR;
+}
+
+function rewriteGhcrImageToMirror(imageRef: string, mirrorHost: string): string {
+  return imageRef.replace(/^ghcr\.io\//i, `${mirrorHost}/`);
+}
+
+function createMirroredComposeFile(
+  workspaceDir: string,
+  composeRelPath: string,
+  mirrorHost: string,
+): { filePath: string; changed: boolean } {
+  const fullPath = path.join(workspaceDir, composeRelPath);
+  const raw = fs.readFileSync(fullPath, 'utf8');
+  const rewritten = raw.replace(/(?<=[\s"'=:]|^)ghcr\.io\//gim, `${mirrorHost}/`);
+  const mirrorRel = '.sokkan-ghcr-mirror.compose.yml';
+  fs.writeFileSync(path.join(workspaceDir, mirrorRel), rewritten, { mode: 0o600 });
+  return { filePath: mirrorRel, changed: rewritten !== raw };
+}
+
 function sanitizeSlug(slug: string): string {
   if (!/^[a-z0-9-]+$/.test(slug)) {
     throw new Error('اسلاگ پروژه فقط می‌تواند شامل حروف کوچک انگلیسی، عدد و خط تیره باشد.');
@@ -434,19 +464,27 @@ async function executePipeline(
         privateNets.length > 0 ? privateNets.map((n) => n.docker_name) : [defaultNet];
       const containerName = `sokkan-${project.slug}`;
       if (deployStrategy === 'github_actions') {
-      setDeployProgress(deploymentId, 'build', 'دریافت ایمیج‌های آماده از GHCR...', 35);
+        const useMirror = project.use_ghcr_mirror === 1 || Boolean(process.env.GHCR_MIRROR?.trim());
+        const mirrorHost = getConfiguredGhcrMirror();
+        setDeployProgress(
+          deploymentId,
+          'build',
+          useMirror ? `دریافت ایمیج آماده از میرور شکن (${mirrorHost})...` : 'دریافت ایمیج‌های آماده از GHCR...',
+          35,
+        );
         if (project.build_mode === 'compose') {
           const cf = project.actions_compose_file.trim() || 'docker-compose.ghcr.yml';
           appendDeployLog(
             deploymentId,
-            `حالت GitHub Actions (Compose) — دستور معادل روی VPS: docker compose -f ${cf} pull && docker compose -f ${cf} up -d --no-build`,
+            `حالت GitHub Actions (Compose${useMirror ? ` · میرور شکن ${mirrorHost}` : ''}) — دستور معادل روی VPS: docker compose -f ${cf} pull && docker compose -f ${cf} up -d --no-build`,
           );
         } else {
-          const img =
+          const rawImg =
             project.ghcr_image.trim() || `ghcr.io/${owner.toLowerCase()}/${repo.toLowerCase()}:latest`;
+          const img = useMirror ? rewriteGhcrImageToMirror(rawImg, mirrorHost) : rawImg;
           appendDeployLog(
             deploymentId,
-            `حالت GitHub Actions (GHCR) — دستور معادل روی VPS: docker pull ${img} && docker run -d --name ${containerName} --network ${targetNetNames[0]} ${img}`,
+            `حالت GitHub Actions (GHCR${useMirror ? ` · میرور شکن` : ''}) — دستور معادل روی VPS: docker pull ${img} && docker run -d --name ${containerName} --network ${targetNetNames[0]} ${img}`,
           );
         }
       } else if (project.build_mode === 'compose') {
@@ -581,11 +619,25 @@ async function executePipeline(
     const containerName = `sokkan-${project.slug}`;
 
     if (deployStrategy === 'github_actions') {
+      const mirrorHost = getConfiguredGhcrMirror();
+      const useMirrorExplicit =
+        project.use_ghcr_mirror === 1 || Boolean(process.env.GHCR_MIRROR?.trim());
+
+      setDeployProgress(
+        deploymentId,
+        'build',
+        useMirrorExplicit
+          ? `دریافت ایمیج آماده از میرور شکن (${mirrorHost})...`
+          : 'دریافت ایمیج‌های آماده از GHCR...',
+        35,
+      );
       appendDeployLog(
         deploymentId,
-        'حالت GitHub Actions فعال است — بدون بیلد روی VPS، دریافت مستقیم ایمیج آماده (GHCR)...',
+        useMirrorExplicit
+          ? `حالت GitHub Actions فعال است — دریافت مستقیم ایمیج از میرور شکن (${mirrorHost}) بدون بیلد روی VPS...`
+          : 'حالت GitHub Actions فعال است — بدون بیلد روی VPS، دریافت مستقیم ایمیج آماده (GHCR)...',
       );
-      if (token) {
+      if (token && !useMirrorExplicit) {
         appendDeployLog(
           deploymentId,
           `احراز هویت در رجیستری ghcr.io (${resolvedAuth.source === 'github_app' ? 'GitHub App' : `حساب ${owner}`})...`,
@@ -615,51 +667,137 @@ async function executePipeline(
           project.actions_compose_file.trim() || defaultGhcrFile,
           'docker-compose.ghcr.yml',
         );
-        appendDeployLog(deploymentId, `دریافت ایمیج‌های آماده با ${composeFile} (docker compose pull)...`);
-        const pullCode = await runCommandSafe(
-          'docker',
-          ['compose', '-p', containerName, '-f', composeFile, 'pull'],
-          workspaceDir,
-          deploymentId,
-          undefined,
-          secretsToMask,
-        );
-        if (pullCode !== 0) {
-          throw new Error(`دریافت ایمیج‌های آماده (docker compose pull) ناموفق بود (کد ${pullCode}).`);
-        }
-        setDeployProgress(deploymentId, 'deploy', `راه‌اندازی سرویس‌ها (${composeFile})...`, 76);
-        appendDeployLog(deploymentId, `اجرای سرویس‌ها بدون بیلد محلی (${composeFile})...`);
-        const upCode = await runCommandSafe(
-          'docker',
-          ['compose', '-p', containerName, '-f', composeFile, 'up', '-d', '--no-build', '--remove-orphans'],
-          workspaceDir,
-          deploymentId,
-          undefined,
-          secretsToMask,
-        );
-        if (upCode !== 0) {
-          throw new Error(`اجرای docker compose ناموفق بود (کد ${upCode}).`);
+        let activeComposeFile = composeFile;
+        let mirrorTempFile: string | null = null;
+        let composeEnv: Record<string, string> | undefined;
+
+        try {
+          if (useMirrorExplicit) {
+            const mirrored = createMirroredComposeFile(workspaceDir, composeFile, mirrorHost);
+            activeComposeFile = mirrored.filePath;
+            mirrorTempFile = path.join(workspaceDir, mirrored.filePath);
+            composeEnv = { GHCR_REGISTRY: mirrorHost };
+            appendDeployLog(
+              deploymentId,
+              `دریافت ایمیج‌ها از طریق میرور شکن (${mirrorHost}) با فایل ${composeFile}...`,
+            );
+            const pullCode = await runCommandSafe(
+              'docker',
+              ['compose', '-p', containerName, '-f', activeComposeFile, 'pull'],
+              workspaceDir,
+              deploymentId,
+              composeEnv,
+              secretsToMask,
+            );
+            if (pullCode !== 0) {
+              throw new Error(
+                `دریافت ایمیج از میرور شکن (${mirrorHost}) ناموفق بود (کد ${pullCode}). توجه: میرور شکن فقط ایمیج‌های عمومی GHCR را پشتیبانی می‌کند.`,
+              );
+            }
+          } else {
+            appendDeployLog(deploymentId, `دریافت ایمیج‌های آماده با ${composeFile} (docker compose pull)...`);
+            const pullCode = await runCommandSafe(
+              'docker',
+              ['compose', '-p', containerName, '-f', composeFile, 'pull'],
+              workspaceDir,
+              deploymentId,
+              undefined,
+              secretsToMask,
+            );
+            if (pullCode !== 0) {
+              // Automatic fallback to Shecan GHCR mirror when direct ghcr.io pull fails
+              const mirrored = createMirroredComposeFile(workspaceDir, composeFile, mirrorHost);
+              mirrorTempFile = path.join(workspaceDir, mirrored.filePath);
+              if (mirrored.changed) {
+                setDeployProgress(deploymentId, 'build', `تلاش مجدد با میرور شکن (${mirrorHost})...`, 50);
+                appendDeployLog(
+                  deploymentId,
+                  `دریافت مستقیم از ghcr.io ناموفق بود (کد ${pullCode}) — تلاش خودکار با میرور شکن (${mirrorHost})...`,
+                );
+                const mirrorPullCode = await runCommandSafe(
+                  'docker',
+                  ['compose', '-p', containerName, '-f', mirrored.filePath, 'pull'],
+                  workspaceDir,
+                  deploymentId,
+                  { GHCR_REGISTRY: mirrorHost },
+                  secretsToMask,
+                );
+                if (mirrorPullCode !== 0) {
+                  throw new Error(
+                    `دریافت ایمیج‌های آماده (docker compose pull) از ghcr.io و میرور شکن ناموفق بود (کد ${mirrorPullCode}).`,
+                  );
+                }
+                activeComposeFile = mirrored.filePath;
+                composeEnv = { GHCR_REGISTRY: mirrorHost };
+              } else {
+                throw new Error(`دریافت ایمیج‌های آماده (docker compose pull) ناموفق بود (کد ${pullCode}).`);
+              }
+            }
+          }
+
+          setDeployProgress(deploymentId, 'deploy', `راه‌اندازی سرویس‌ها (${composeFile})...`, 76);
+          appendDeployLog(deploymentId, `اجرای سرویس‌ها بدون بیلد محلی (${composeFile})...`);
+          const upCode = await runCommandSafe(
+            'docker',
+            ['compose', '-p', containerName, '-f', activeComposeFile, 'up', '-d', '--no-build', '--remove-orphans'],
+            workspaceDir,
+            deploymentId,
+            composeEnv,
+            secretsToMask,
+          );
+          if (upCode !== 0) {
+            throw new Error(`اجرای docker compose ناموفق بود (کد ${upCode}).`);
+          }
+        } finally {
+          if (mirrorTempFile && fs.existsSync(mirrorTempFile)) {
+            fs.rmSync(mirrorTempFile, { force: true });
+          }
         }
       } else {
-        const imageRef = validateDockerImageRef(
+        const directImageRef = validateDockerImageRef(
           project.ghcr_image.trim() || `ghcr.io/${owner.toLowerCase()}/${repo.toLowerCase()}:latest`,
         );
-        appendDeployLog(deploymentId, `دریافت ایمیج آماده ${imageRef}...`);
+        const mirroredImageRef = rewriteGhcrImageToMirror(directImageRef, mirrorHost);
+        const isGhcrImage = /^ghcr\.io\//i.test(directImageRef);
+
+        let imageToRun = useMirrorExplicit && isGhcrImage ? mirroredImageRef : directImageRef;
+
+        appendDeployLog(deploymentId, `دریافت ایمیج آماده ${imageToRun}...`);
         const pullCode = await runCommandSafe(
           'docker',
-          ['pull', imageRef],
+          ['pull', imageToRun],
           workspaceDir,
           deploymentId,
           undefined,
           secretsToMask,
         );
         if (pullCode !== 0) {
-          throw new Error(`دریافت ایمیج ${imageRef} ناموفق بود (کد ${pullCode}).`);
+          if (!useMirrorExplicit && isGhcrImage) {
+            appendDeployLog(
+              deploymentId,
+              `دریافت مستقیم از ghcr.io ناموفق بود (کد ${pullCode}) — تلاش خودکار با میرور شکن (${mirroredImageRef})...`,
+            );
+            const mirrorPullCode = await runCommandSafe(
+              'docker',
+              ['pull', mirroredImageRef],
+              workspaceDir,
+              deploymentId,
+              undefined,
+              secretsToMask,
+            );
+            if (mirrorPullCode !== 0) {
+              throw new Error(
+                `دریافت ایمیج ${directImageRef} (و میرور شکن) ناموفق بود (کد ${mirrorPullCode}).`,
+              );
+            }
+            imageToRun = mirroredImageRef;
+          } else {
+            throw new Error(`دریافت ایمیج ${imageToRun} ناموفق بود (کد ${pullCode}).`);
+          }
         }
 
         setDeployProgress(deploymentId, 'deploy', `راه‌اندازی کانتینر ${containerName}...`, 78);
-        setDeployProgress(deploymentId, 'deploy', `راه‌اندازی کانتینر ${containerName}...`, 78);
-      appendDeployLog(deploymentId, `جایگزینی کانتینر ${containerName} روی شبکه ${primaryNet}...`);
+        appendDeployLog(deploymentId, `جایگزینی کانتینر ${containerName} روی شبکه ${primaryNet}...`);
         await runCommandSafe('docker', ['rm', '-f', containerName], workspaceDir, deploymentId).catch(
           () => 0,
         );
@@ -685,7 +823,7 @@ async function executePipeline(
         if (fs.existsSync(path.join(workspaceDir, '.env'))) {
           runArgs.push('--env-file', path.join(workspaceDir, '.env'));
         }
-        runArgs.push(imageRef);
+        runArgs.push(imageToRun);
 
         const runCode = await runCommandSafe('docker', runArgs, workspaceDir, deploymentId);
         if (runCode !== 0) {

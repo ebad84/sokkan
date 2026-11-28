@@ -178,6 +178,7 @@ ensureColumn('projects', 'private_network_id', 'private_network_id TEXT');
 ensureColumn('projects', 'deploy_strategy', "deploy_strategy TEXT NOT NULL DEFAULT 'local'");
 ensureColumn('projects', 'ghcr_image', "ghcr_image TEXT NOT NULL DEFAULT ''");
 ensureColumn('projects', 'actions_compose_file', "actions_compose_file TEXT NOT NULL DEFAULT ''");
+ensureColumn('projects', 'use_ghcr_mirror', 'use_ghcr_mirror INTEGER NOT NULL DEFAULT 0');
 ensureColumn('projects', 'github_installation_id', 'github_installation_id INTEGER NOT NULL DEFAULT 0');
 ensureColumn('services', 'owner_user_id', "owner_user_id TEXT NOT NULL DEFAULT 'usr_admin'");
 ensureColumn('services', 'private_network_id', 'private_network_id TEXT');
@@ -334,6 +335,7 @@ export interface ProjectRow {
   deploy_strategy: string;
   ghcr_image: string;
   actions_compose_file: string;
+  use_ghcr_mirror: number;
   github_installation_id: number;
   private_network_id: string | null;
   created_at: string;

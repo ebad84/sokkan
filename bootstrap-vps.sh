@@ -164,7 +164,9 @@ fi
 
 log "8/11 Configuring Docker daemon (log limits + automatic registry mirrors)"
 HUB_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || echo "000")
-echo "Docker Hub HTTP code: ${HUB_CODE}"
+GHCR_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || echo "000")
+echo "Docker Hub HTTP code: ${HUB_CODE} | GHCR HTTP code: ${GHCR_CODE}"
+GHCR_MIRROR_VAL=""
 if [ "$HUB_CODE" = "401" ]; then
   sudo tee /etc/docker/daemon.json >/dev/null <<'JSON'
 {
@@ -181,6 +183,17 @@ else
   "log-opts": { "max-size": "10m", "max-file": "3" }
 }
 JSON
+fi
+if [ "$GHCR_CODE" != "401" ] && [ "$GHCR_CODE" != "200" ]; then
+  warn "GHCR unreachable or restricted (${GHCR_CODE}) -> enabling Shecan GHCR mirror (mirror-ghcr.pkg.shecan.ir)"
+  GHCR_MIRROR_VAL="mirror-ghcr.pkg.shecan.ir"
+  sudo mkdir -p /etc/containerd/certs.d/ghcr.io
+  sudo tee /etc/containerd/certs.d/ghcr.io/hosts.toml >/dev/null <<'TOML'
+server = "https://ghcr.io"
+
+[host."https://mirror-ghcr.pkg.shecan.ir"]
+  capabilities = ["pull", "resolve"]
+TOML
 fi
 sudo systemctl restart docker
 sleep 5
@@ -219,6 +232,7 @@ CADDYFILE_PATH=/etc/caddy/Caddyfile
 CADDY_ADMIN_URL=http://caddy:2019
 CADDY_CONTAINER_NAME=caddy
 BESZEL_KEY=
+GHCR_MIRROR=${GHCR_MIRROR_VAL}
 EOF
   chmod 600 "${INSTALL_DIR}/.env"
   echo "Created .env with secure random keys."
@@ -226,6 +240,7 @@ else
   grep -q '^DOCKER_NETWORK=' "${INSTALL_DIR}/.env" || echo "DOCKER_NETWORK=${DOCKER_NET}" >> "${INSTALL_DIR}/.env"
   grep -q '^CADDY_CONTAINER_NAME=' "${INSTALL_DIR}/.env" || echo "CADDY_CONTAINER_NAME=caddy" >> "${INSTALL_DIR}/.env"
   grep -q '^BESZEL_KEY=' "${INSTALL_DIR}/.env" || echo "BESZEL_KEY=" >> "${INSTALL_DIR}/.env"
+  grep -q '^GHCR_MIRROR=' "${INSTALL_DIR}/.env" || echo "GHCR_MIRROR=${GHCR_MIRROR_VAL}" >> "${INSTALL_DIR}/.env"
   echo "Existing .env preserved."
 fi
 

@@ -401,6 +401,7 @@ function serializeProject(p: ProjectRow) {
     deployStrategy: p.deploy_strategy === 'github_actions' ? 'github_actions' : 'local',
     ghcrImage: p.ghcr_image || '',
     actionsComposeFile: p.actions_compose_file || '',
+    useGhcrMirror: p.use_ghcr_mirror === 1,
     buildFilePath: p.build_file_path,
     dockerfileContext: p.dockerfile_context,
     containerPort: p.container_port,
@@ -1890,6 +1891,7 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
     }
     const actionsComposeFile =
       typeof body.actionsComposeFile === 'string' ? body.actionsComposeFile.trim() : '';
+    const useGhcrMirror = body.useGhcrMirror === true;
     const buildFilePath = String(body.buildFilePath || (buildMode === 'compose' ? 'docker-compose.yml' : 'Dockerfile')).trim();
     const dockerfileContext = String(body.dockerfileContext || '.').trim();
     const containerPort = Number(body.containerPort || 3000);
@@ -1953,12 +1955,12 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
 
     db.prepare(
       `INSERT INTO projects (
-        id, name, slug, repo_url, branch, build_mode, deploy_strategy, ghcr_image, actions_compose_file,
+        id, name, slug, repo_url, branch, build_mode, deploy_strategy, ghcr_image, actions_compose_file, use_ghcr_mirror,
         build_file_path, dockerfile_context,
         container_port, domain, caddy_enabled, caddy_extra_directives, auto_deploy_webhook,
         polling_interval_sec, github_token_enc, webhook_secret_enc, env_vars_enc,
         last_commit_sha, last_commit_msg, status, owner_user_id, github_installation_id, private_network_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)`,
     ).run(
       id,
       name,
@@ -1969,6 +1971,7 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       deployStrategy,
       ghcrImage,
       actionsComposeFile,
+      useGhcrMirror ? 1 : 0,
       buildFilePath,
       dockerfileContext,
       containerPort,
@@ -2050,6 +2053,8 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       body.actionsComposeFile !== undefined
         ? String(body.actionsComposeFile).trim()
         : existing.actions_compose_file || '';
+    const useGhcrMirror =
+      body.useGhcrMirror !== undefined ? (body.useGhcrMirror ? 1 : 0) : existing.use_ghcr_mirror;
     const buildFilePath =
       body.buildFilePath !== undefined ? String(body.buildFilePath).trim() : existing.build_file_path;
     const containerPort =
@@ -2138,7 +2143,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE projects SET
-        name = ?, branch = ?, build_mode = ?, deploy_strategy = ?, ghcr_image = ?, actions_compose_file = ?,
+        name = ?, branch = ?, build_mode = ?, deploy_strategy = ?, ghcr_image = ?, actions_compose_file = ?, use_ghcr_mirror = ?,
         build_file_path = ?, container_port = ?,
         domain = ?, caddy_enabled = ?, caddy_extra_directives = ?, auto_deploy_webhook = ?,
         polling_interval_sec = ?, github_token_enc = ?, webhook_secret_enc = ?, env_vars_enc = ?,
@@ -2151,6 +2156,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       deployStrategy,
       ghcrImage,
       actionsComposeFile,
+      useGhcrMirror,
       buildFilePath,
       containerPort,
       domain,
@@ -3010,6 +3016,7 @@ function buildFullBackupPayload(): Record<string, unknown> {
         deployStrategy: p.deploy_strategy || 'local',
         ghcrImage: p.ghcr_image || '',
         actionsComposeFile: p.actions_compose_file || '',
+        useGhcrMirror: p.use_ghcr_mirror === 1,
         buildFilePath: p.build_file_path,
         dockerfileContext: p.dockerfile_context,
         containerPort: p.container_port,
@@ -3396,13 +3403,13 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
 
         db.prepare(
           `INSERT INTO projects (
-            id, name, slug, repo_url, branch, build_mode, deploy_strategy, ghcr_image, actions_compose_file,
+            id, name, slug, repo_url, branch, build_mode, deploy_strategy, ghcr_image, actions_compose_file, use_ghcr_mirror,
             build_file_path, dockerfile_context,
             container_port, domain, caddy_enabled, caddy_extra_directives, auto_deploy_webhook,
             polling_interval_sec, github_token_enc, webhook_secret_enc, env_vars_enc,
             last_commit_sha, last_commit_msg, last_deployed_at, status, owner_user_id, github_installation_id, private_network_id,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)`,
         ).run(
           id,
           String(rawProj.name || slug),
@@ -3413,6 +3420,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           rawProj.deployStrategy === 'github_actions' ? 'github_actions' : 'local',
           typeof rawProj.ghcrImage === 'string' ? rawProj.ghcrImage.trim() : '',
           typeof rawProj.actionsComposeFile === 'string' ? rawProj.actionsComposeFile.trim() : '',
+          rawProj.useGhcrMirror === true ? 1 : 0,
           String(rawProj.buildFilePath || 'Dockerfile'),
           String(rawProj.dockerfileContext || '.'),
           Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3000,
