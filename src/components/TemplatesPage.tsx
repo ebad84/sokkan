@@ -2,10 +2,13 @@ import {
   Check,
   Copy,
   Database,
+  Download,
   Eye,
   EyeOff,
+  FileText,
   Globe,
   Layers,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
@@ -13,11 +16,13 @@ import {
   Search,
   Square,
   Trash2,
+  Upload,
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { apiFetch } from '../api';
+import { parseEnvText, rowsToEnvRecord, serializeEnvRows } from '../lib/envFile';
 import type { DeployedService, PrivateNetwork, ServiceTemplate } from '../types';
 
 interface TemplatesPageProps {
@@ -63,6 +68,19 @@ export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Service env editor modal state
+  const [editingServiceEnv, setEditingServiceEnv] = useState<DeployedService | null>(null);
+  const [svcEnvRows, setSvcEnvRows] = useState<Array<{ id: string; key: string; value: string }>>([]);
+  const [svcEnvMode, setSvcEnvMode] = useState<'list' | 'raw'>('list');
+  const [svcEnvRawText, setSvcEnvRawText] = useState('');
+  const [svcEnvShowAll, setSvcEnvShowAll] = useState(true);
+  const [svcEnvRevealedIds, setSvcEnvRevealedIds] = useState<Record<string, boolean>>({});
+  const [svcEnvLoading, setSvcEnvLoading] = useState(false);
+  const [svcEnvSaving, setSvcEnvSaving] = useState(false);
+  const [svcEnvError, setSvcEnvError] = useState('');
+  const [svcEnvNotice, setSvcEnvNotice] = useState('');
+  const svcEnvFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -174,6 +192,115 @@ export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps
       setError(err instanceof Error ? err.message : 'حذف سرویس ناموفق بود');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const makeSvcRowId = () => `senv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  const openServiceEnvModal = async (svc: DeployedService) => {
+    setEditingServiceEnv(svc);
+    setSvcEnvRows([]);
+    setSvcEnvRawText('');
+    setSvcEnvMode('list');
+    setSvcEnvShowAll(true);
+    setSvcEnvRevealedIds({});
+    setSvcEnvError('');
+    setSvcEnvNotice('');
+    setSvcEnvLoading(true);
+    try {
+      const res = await apiFetch<{
+        entries: Array<{ key: string; value: string }>;
+        rawEnvText: string;
+      }>(`/api/services/${encodeURIComponent(svc.id)}/env`);
+      const rows = (res.entries ?? []).map((item) => ({
+        id: makeSvcRowId(),
+        key: item.key,
+        value: item.value,
+      }));
+      setSvcEnvRows(rows);
+      setSvcEnvRawText(res.rawEnvText ?? serializeEnvRows(rows));
+    } catch (err) {
+      setSvcEnvError(err instanceof Error ? err.message : 'خطا در خواندن متغیرهای سرویس');
+    } finally {
+      setSvcEnvLoading(false);
+    }
+  };
+
+  const handleSwitchSvcEnvMode = (nextMode: 'list' | 'raw') => {
+    if (nextMode === svcEnvMode) return;
+    if (nextMode === 'raw') {
+      setSvcEnvRawText(serializeEnvRows(svcEnvRows));
+    } else {
+      const parsed = parseEnvText(svcEnvRawText);
+      setSvcEnvRows(parsed.map((item) => ({ id: makeSvcRowId(), key: item.key, value: item.value })));
+    }
+    setSvcEnvMode(nextMode);
+  };
+
+  const handleSvcEnvFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseEnvText(text);
+      if (parsed.length === 0) {
+        setSvcEnvNotice(`هیچ متغیر معتبری در فایل ${file.name} پیدا نشد.`);
+        return;
+      }
+      const base =
+        svcEnvMode === 'raw'
+          ? parseEnvText(svcEnvRawText).map((r) => ({ id: makeSvcRowId(), key: r.key, value: r.value }))
+          : [...svcEnvRows];
+      const map = new Map<string, { id: string; key: string; value: string }>();
+      for (const r of base) {
+        if (r.key.trim()) map.set(r.key.trim(), r);
+      }
+      for (const p of parsed) {
+        const prev = map.get(p.key);
+        map.set(p.key, { id: prev?.id ?? makeSvcRowId(), key: p.key, value: p.value });
+      }
+      const merged = Array.from(map.values());
+      setSvcEnvRows(merged);
+      setSvcEnvRawText(serializeEnvRows(merged));
+      setSvcEnvNotice(`${parsed.length} متغیر از فایل ${file.name} خوانده شد.`);
+    } catch {
+      setSvcEnvError('خطا در خواندن فایل .env');
+    }
+  };
+
+  const handleDownloadSvcEnv = () => {
+    if (!editingServiceEnv) return;
+    const raw = svcEnvMode === 'raw' ? svcEnvRawText : serializeEnvRows(svcEnvRows);
+    const blob = new Blob([raw ? `${raw}\n` : ''], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${editingServiceEnv.slug || 'service'}.env`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSaveServiceEnv = async (redeploy: boolean) => {
+    if (!editingServiceEnv) return;
+    setSvcEnvSaving(true);
+    setSvcEnvError('');
+    try {
+      const effectiveRows = svcEnvMode === 'raw' ? parseEnvText(svcEnvRawText) : svcEnvRows;
+      const envVars = rowsToEnvRecord(effectiveRows);
+      await apiFetch(`/api/services/${encodeURIComponent(editingServiceEnv.id)}/env`, {
+        method: 'PATCH',
+        body: JSON.stringify({ envVars, replaceEnvVars: true, redeploy }),
+      });
+      setEditingServiceEnv(null);
+      await loadAll();
+      onServiceChanged();
+    } catch (err) {
+      setSvcEnvError(err instanceof Error ? err.message : 'ذخیره متغیرهای سرویس ناموفق بود');
+    } finally {
+      setSvcEnvSaving(false);
     }
   };
 
@@ -407,6 +534,17 @@ export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps
                       className="p-2 rounded-lg bg-[#0B0F17] border border-[#1F2937] hover:border-sky-500/50 text-sky-400 cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busyId === svc.id}
+                      onClick={() => void openServiceEnvModal(svc)}
+                      title="مشاهده و ویرایش متغیرهای محیطی (.env)"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-sky-300 bg-[#0B0F17] border border-[#1F2937] hover:border-sky-500/50 rounded-lg cursor-pointer whitespace-nowrap"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      متغیرها ({svc.envKeys.length})
                     </button>
 
                     <button
@@ -693,6 +831,220 @@ export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Service Env Editor Modal */}
+      {editingServiceEnv && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-xl bg-[#111827] border border-[#1F2937] rounded-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-6 py-4 border-b border-[#1F2937] flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">
+                  متغیرهای محیطی سرویس: {editingServiceEnv.name}
+                </h2>
+                <p className="text-xs font-mono text-slate-400 mt-0.5">{editingServiceEnv.containerName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingServiceEnv(null)}
+                className="text-slate-400 hover:text-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    ref={svcEnvFileInputRef}
+                    type="file"
+                    accept=".env,.env.*,text/plain,*"
+                    onChange={handleSvcEnvFileUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => svcEnvFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-lg cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    خواندن فایل .env
+                  </button>
+                  {svcEnvMode === 'list' && (
+                    <button
+                      type="button"
+                      onClick={() => setSvcEnvShowAll((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-slate-300 bg-[#0B0F17] hover:bg-[#1F2937] border border-[#1F2937] rounded-lg cursor-pointer"
+                    >
+                      {svcEnvShowAll ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      {svcEnvShowAll ? 'مخفی کردن' : 'نمایش همه'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleDownloadSvcEnv}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-slate-300 bg-[#0B0F17] hover:bg-[#1F2937] border border-[#1F2937] rounded-lg cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    دانلود .env
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1 p-0.5 bg-[#0B0F17] border border-[#1F2937] rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchSvcEnvMode('list')}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer ${
+                      svcEnvMode === 'list' ? 'bg-[#1F2937] text-slate-100' : 'text-slate-400'
+                    }`}
+                  >
+                    جدول
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchSvcEnvMode('raw')}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer ${
+                      svcEnvMode === 'raw' ? 'bg-[#1F2937] text-slate-100' : 'text-slate-400'
+                    }`}
+                  >
+                    متن .env
+                  </button>
+                </div>
+              </div>
+
+              {svcEnvError && (
+                <div className="bg-red-500/10 border border-red-500/20 rounded-lg px-3.5 py-2.5 text-red-400">
+                  {svcEnvError}
+                </div>
+              )}
+              {svcEnvNotice && (
+                <div className="bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-3.5 py-2 text-emerald-300">
+                  {svcEnvNotice}
+                </div>
+              )}
+
+              {svcEnvLoading ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                  در حال خواندن متغیرهای سرویس...
+                </div>
+              ) : svcEnvMode === 'raw' ? (
+                <textarea
+                  dir="ltr"
+                  rows={10}
+                  value={svcEnvRawText}
+                  onChange={(e) => setSvcEnvRawText(e.target.value)}
+                  placeholder="KEY=VALUE"
+                  className="w-full bg-[#070B12] border border-[#1F2937] rounded-lg p-3 text-emerald-200 font-mono text-[11px] leading-relaxed focus:outline-none focus:border-sky-500"
+                />
+              ) : (
+                <div className="space-y-2">
+                  {svcEnvRows.map((row) => {
+                    const isVisible = svcEnvShowAll || Boolean(svcEnvRevealedIds[row.id]);
+                    return (
+                      <div key={row.id} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={row.key}
+                          onChange={(e) =>
+                            setSvcEnvRows((prev) =>
+                              prev.map((item) =>
+                                item.id === row.id ? { ...item, key: e.target.value } : item,
+                              ),
+                            )
+                          }
+                          placeholder="KEY"
+                          className="w-[38%] bg-[#0B0F17] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-sky-200 font-mono text-[11px]"
+                        />
+                        <input
+                          type={isVisible ? 'text' : 'password'}
+                          dir="ltr"
+                          value={row.value}
+                          onChange={(e) =>
+                            setSvcEnvRows((prev) =>
+                              prev.map((item) =>
+                                item.id === row.id ? { ...item, value: e.target.value } : item,
+                              ),
+                            )
+                          }
+                          placeholder="VALUE"
+                          className="flex-1 bg-[#0B0F17] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-slate-100 font-mono text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSvcEnvRevealedIds((prev) => ({ ...prev, [row.id]: !isVisible }))
+                          }
+                          className="p-1.5 text-slate-400 hover:text-slate-100 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer"
+                        >
+                          {isVisible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => copyText(`senv-${row.id}`, row.value)}
+                          className="p-1.5 text-slate-400 hover:text-sky-400 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer"
+                        >
+                          {copiedKey === `senv-${row.id}` ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSvcEnvRows((prev) => prev.filter((item) => item.id !== row.id))
+                          }
+                          className="p-1.5 text-slate-400 hover:text-red-400 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSvcEnvRows((prev) => [...prev, { id: makeSvcRowId(), key: '', value: '' }])
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300 pt-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    افزودن متغیر جدید
+                  </button>
+                </div>
+              )}
+
+              <div className="pt-4 border-t border-[#1F2937] flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingServiceEnv(null)}
+                  className="px-3.5 py-2 text-slate-300 hover:text-slate-100 cursor-pointer"
+                >
+                  بستن
+                </button>
+                <button
+                  type="button"
+                  disabled={svcEnvSaving || svcEnvLoading}
+                  onClick={() => void handleSaveServiceEnv(false)}
+                  className="px-4 py-2 bg-[#1F2937] hover:bg-slate-700 disabled:opacity-50 text-slate-100 font-medium rounded-lg cursor-pointer"
+                >
+                  {svcEnvSaving ? 'در حال ذخیره...' : 'فقط ذخیره'}
+                </button>
+                <button
+                  type="button"
+                  disabled={svcEnvSaving || svcEnvLoading}
+                  onClick={() => void handleSaveServiceEnv(true)}
+                  className="px-4 py-2 bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg cursor-pointer"
+                >
+                  {svcEnvSaving ? 'در حال اعمال...' : 'ذخیره و اعمال روی کانتینر'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

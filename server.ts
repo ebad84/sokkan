@@ -27,7 +27,9 @@ import {
 import {
   cleanupProjectWorkspace,
   deployLogBus,
+  getProjectWorkspaceEnvPath,
   startBackgroundSchedulers,
+  syncWorkspaceEnvFile,
   triggerDeployment,
 } from './server/cicd.ts';
 import {
@@ -80,7 +82,9 @@ import {
   removeDockerNetwork,
 } from './server/docker.ts';
 import {
+  fetchGitHubRepoEnvEntries,
   inspectGitHubRepo,
+  parseDotEnvEntries,
   parseGitHubRepoUrl,
   validateBranchName,
 } from './server/github.ts';
@@ -2018,7 +2022,7 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
   }
 });
 
-app.get('/api/projects/:id/env', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/projects/:id/env', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const user = req.authUser!;
     const id = String(req.params.id || '');
@@ -2032,14 +2036,55 @@ app.get('/api/projects/:id/env', requireAuth, (req: AuthenticatedRequest, res) =
       return;
     }
 
-    const envMap = safeJsonObject(decryptSecret(existing.env_vars_enc));
-    const entries = Object.entries(envMap).map(([key, value]) => ({
-      key,
-      value: String(value ?? '').replace(/[\r\n]+/g, ' '),
-    }));
+    res.setHeader('Cache-Control', 'no-store');
+    const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : 'saved';
+    const workspaceEnvPath = getProjectWorkspaceEnvPath(existing.slug);
+    const workspaceEnvExists = Boolean(workspaceEnvPath && fs.existsSync(workspaceEnvPath));
+
+    let entries: Array<{ key: string; value: string }> = [];
+    let fileName: string | null = null;
+
+    if (source === 'workspace') {
+      if (!workspaceEnvPath || !fs.existsSync(workspaceEnvPath)) {
+        res.status(404).json({
+          error: 'فایل .env در فضای کاری سرور برای این پروژه پیدا نشد (احتمالاً هنوز دیپلوی نشده یا فایلی وجود ندارد).',
+        });
+        return;
+      }
+      const rawDisk = fs.readFileSync(workspaceEnvPath, 'utf8');
+      entries = parseDotEnvEntries(rawDisk);
+      fileName = '.env';
+    } else if (source === 'repo') {
+      const manualPat = decryptSecret(existing.github_token_enc);
+      const { owner } = parseGitHubRepoUrl(existing.repo_url);
+      const resolvedAuth = await resolveGitHubTokenForRepo(
+        owner,
+        manualPat,
+        existing.github_installation_id || undefined,
+      );
+      const repoEnv = await fetchGitHubRepoEnvEntries(
+        existing.repo_url,
+        existing.branch,
+        resolvedAuth.token,
+      );
+      if (!repoEnv.fileName) {
+        res.status(404).json({
+          error: 'هیچ فایل .env یا .env.example در ریشه مخزن گیتهاب پیدا نشد.',
+        });
+        return;
+      }
+      entries = repoEnv.entries;
+      fileName = repoEnv.fileName;
+    } else {
+      const envMap = safeJsonObject(decryptSecret(existing.env_vars_enc));
+      entries = Object.entries(envMap).map(([key, value]) => ({
+        key,
+        value: String(value ?? '').replace(/[\r\n]+/g, ' '),
+      }));
+    }
+
     const rawEnvText = entries.map((e) => `${e.key}=${e.value}`).join('\n');
 
-    res.setHeader('Cache-Control', 'no-store');
     const wantDownload = req.query.download === '1' || req.query.download === 'true';
     if (wantDownload) {
       const safeSlug = existing.slug.replace(/[^a-zA-Z0-9._-]/g, '') || 'project';
@@ -2052,6 +2097,9 @@ app.get('/api/projects/:id/env', requireAuth, (req: AuthenticatedRequest, res) =
     res.json({
       projectId: existing.id,
       slug: existing.slug,
+      source,
+      fileName,
+      workspaceEnvExists,
       count: entries.length,
       entries,
       rawEnvText,
@@ -2169,20 +2217,23 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
         : existing.webhook_secret_enc;
 
     let envVarsEnc = existing.env_vars_enc;
-    if (body.envVars && typeof body.envVars === 'object') {
-      const currentEnv = JSON.parse(decryptSecret(existing.env_vars_enc) || '{}') as Record<
-        string,
-        string
-      >;
+    let updatedEnvMap: Record<string, string> | null = null;
+    if (body.envVars && typeof body.envVars === 'object' && !Array.isArray(body.envVars)) {
+      const replaceMode = body.replaceEnvVars === true;
+      const nextEnv: Record<string, string> = replaceMode
+        ? {}
+        : safeJsonObject(decryptSecret(existing.env_vars_enc));
       for (const [k, v] of Object.entries(body.envVars as Record<string, string | null>)) {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
+        const cleanKey = k.trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey)) continue;
         if (v === null) {
-          delete currentEnv[k];
+          delete nextEnv[cleanKey];
         } else {
-          currentEnv[k] = String(v);
+          nextEnv[cleanKey] = String(v ?? '').replace(/[\r\n]+/g, ' ');
         }
       }
-      envVarsEnc = encryptSecret(JSON.stringify(currentEnv));
+      updatedEnvMap = nextEnv;
+      envVarsEnc = encryptSecret(JSON.stringify(nextEnv));
     }
 
     const now = new Date().toISOString();
@@ -2216,6 +2267,14 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       now,
       id,
     );
+
+    if (updatedEnvMap) {
+      try {
+        syncWorkspaceEnvFile(existing.slug, updatedEnvMap, false);
+      } catch {
+        // Non-fatal: workspace .env will also be written on next deploy
+      }
+    }
 
     if (body.privateNetworkId !== undefined && nextPrivateNetworkId !== existing.private_network_id) {
       syncPrimaryNetworkAttachment(
@@ -2722,6 +2781,113 @@ app.post('/api/services', requireAuth, async (req: AuthenticatedRequest, res) =>
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'خطا در راه‌اندازی سرویس آماده';
     res.status(400).json({ error: msg.includes('UNIQUE') ? 'این شناسه سرویس قبلاً ثبت شده است.' : msg });
+  }
+});
+
+app.get('/api/services/:id/env', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const id = String(req.params.id || '');
+    const row = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'سرویس پیدا نشد.' });
+      return;
+    }
+    if (!canAccessResource(req.authUser!, row.owner_user_id)) {
+      res.status(403).json({ error: 'شما مجوز مشاهده متغیرهای محیطی این سرویس را ندارید.' });
+      return;
+    }
+    const envMap = safeJsonObject(decryptSecret(row.env_vars_enc));
+    const entries = Object.entries(envMap).map(([key, value]) => ({
+      key,
+      value: String(value ?? '').replace(/[\r\n]+/g, ' '),
+    }));
+    const rawEnvText = entries.map((e) => `${e.key}=${e.value}`).join('\n');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      serviceId: row.id,
+      slug: row.slug,
+      count: entries.length,
+      entries,
+      rawEnvText,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'خطا در خواندن متغیرهای محیطی سرویس',
+    });
+  }
+});
+
+app.patch('/api/services/:id/env', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = String(req.params.id || '');
+    const row = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'سرویس پیدا نشد.' });
+      return;
+    }
+    if (!canAccessResource(req.authUser!, row.owner_user_id)) {
+      res.status(403).json({ error: 'شما مجوز ویرایش متغیرهای محیطی این سرویس را ندارید.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    if (!body.envVars || typeof body.envVars !== 'object' || Array.isArray(body.envVars)) {
+      res.status(400).json({ error: 'لیست متغیرهای محیطی نامعتبر است.' });
+      return;
+    }
+
+    const replaceMode = body.replaceEnvVars !== false;
+    const nextEnv: Record<string, string> = replaceMode
+      ? {}
+      : safeJsonObject(decryptSecret(row.env_vars_enc));
+    for (const [k, v] of Object.entries(body.envVars as Record<string, string | null>)) {
+      const cleanKey = k.trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey)) continue;
+      if (v === null) {
+        delete nextEnv[cleanKey];
+      } else {
+        nextEnv[cleanKey] = String(v ?? '').replace(/[\r\n]+/g, ' ');
+      }
+    }
+
+    const template = findServiceTemplate(row.template_id);
+    const nextCmdJson = template
+      ? JSON.stringify(resolveCommandTemplate(template.commandTemplate, nextEnv))
+      : row.command_json;
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE services SET env_vars_enc = ?, command_json = ?, updated_at = ? WHERE id = ?').run(
+      encryptSecret(JSON.stringify(nextEnv)),
+      nextCmdJson,
+      now,
+      id,
+    );
+
+    let updatedRow = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow;
+    let executionMode: 'vps' | 'sandbox' | undefined;
+    if (body.redeploy === true) {
+      const deployResult = await deployServiceInstance(updatedRow);
+      executionMode = deployResult.executionMode;
+      db.prepare('UPDATE services SET status = ?, last_message = ?, updated_at = ? WHERE id = ?').run(
+        deployResult.status,
+        deployResult.message,
+        new Date().toISOString(),
+        id,
+      );
+      updatedRow = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      service: serializeService(updatedRow),
+      count: Object.keys(nextEnv).length,
+      redeployed: body.redeploy === true,
+      executionMode,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'خطا در ذخیره متغیرهای محیطی سرویس',
+    });
   }
 });
 

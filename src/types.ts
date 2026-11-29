@@ -303,6 +303,8 @@ export interface GitHubInspectionResult {
     image?: string;
   }>;
   envExampleKeys: string[];
+  envFileName?: string | null;
+  envEntries?: Array<{ key: string; value: string }>;
   rootFiles: string[];
 }
 

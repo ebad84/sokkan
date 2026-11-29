@@ -595,10 +595,11 @@ async function executePipeline(
         .map(([k, v]) => `${k}=${String(v).replace(/[\r\n]+/g, ' ')}`)
         .join('\n');
       fs.writeFileSync(envFilePath, envLines + '\n', { mode: 0o600 });
-      appendDeployLog(deploymentId, 'فایل متغیرهای محیطی (.env) در فضای کاری نوشته شد.');
+      appendDeployLog(deploymentId, `فایل متغیرهای محیطی (.env) با ${validEnvEntries.length} متغیر در فضای کاری نوشته شد.`);
     } else if (fs.existsSync(envFilePath)) {
-      fs.unlinkSync(envFilePath);
+      appendDeployLog(deploymentId, 'از فایل .env موجود در فضای کاری/مخزن استفاده می‌شود.');
     }
+    const composeEnvFileArgs = fs.existsSync(envFilePath) ? ['--env-file', envFilePath] : [];
 
     const privateNets = getResourcePrivateNetworks('project', project.id, project.private_network_id);
     const fallbackNetwork = process.env.DOCKER_NETWORK?.trim() || 'web';
@@ -683,7 +684,7 @@ async function executePipeline(
             );
             const pullCode = await runCommandSafe(
               'docker',
-              ['compose', '-p', containerName, '-f', activeComposeFile, 'pull'],
+              ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', activeComposeFile, 'pull'],
               workspaceDir,
               deploymentId,
               composeEnv,
@@ -698,7 +699,7 @@ async function executePipeline(
             appendDeployLog(deploymentId, `دریافت ایمیج‌های آماده با ${composeFile} (docker compose pull)...`);
             const pullCode = await runCommandSafe(
               'docker',
-              ['compose', '-p', containerName, '-f', composeFile, 'pull'],
+              ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', composeFile, 'pull'],
               workspaceDir,
               deploymentId,
               undefined,
@@ -716,7 +717,7 @@ async function executePipeline(
                 );
                 const mirrorPullCode = await runCommandSafe(
                   'docker',
-                  ['compose', '-p', containerName, '-f', mirrored.filePath, 'pull'],
+                  ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', mirrored.filePath, 'pull'],
                   workspaceDir,
                   deploymentId,
                   { GHCR_REGISTRY: mirrorHost },
@@ -739,7 +740,7 @@ async function executePipeline(
           appendDeployLog(deploymentId, `اجرای سرویس‌ها بدون بیلد محلی (${composeFile})...`);
           const upCode = await runCommandSafe(
             'docker',
-            ['compose', '-p', containerName, '-f', activeComposeFile, 'up', '-d', '--no-build', '--remove-orphans'],
+            ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', activeComposeFile, 'up', '-d', '--no-build', '--remove-orphans'],
             workspaceDir,
             deploymentId,
             composeEnv,
@@ -845,7 +846,7 @@ async function executePipeline(
       appendDeployLog(deploymentId, `اجرای docker compose (BuildKit) با فایل ${composeFile}...`);
       const upCode = await runCommandSafe(
         'docker',
-        ['compose', '-p', containerName, '-f', composeFile, 'up', '-d', '--build', '--remove-orphans'],
+        ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', composeFile, 'up', '-d', '--build', '--remove-orphans'],
         workspaceDir,
         deploymentId,
         undefined,
@@ -1018,6 +1019,39 @@ export async function runPollingCycle(): Promise<void> {
 }
 
 let schedulerStarted = false;
+
+export function getProjectWorkspaceEnvPath(slug: string): string | null {
+  if (!/^[a-z0-9-]+$/.test(slug)) return null;
+  const workspacesRoot = path.resolve(getWorkspacesDir());
+  const workspaceDir = path.resolve(workspacesRoot, slug);
+  if (!workspaceDir.startsWith(workspacesRoot + path.sep)) return null;
+  return path.join(workspaceDir, '.env');
+}
+
+export function syncWorkspaceEnvFile(
+  slug: string,
+  envMap: Record<string, string>,
+  removeIfEmpty = false,
+): boolean {
+  const envFilePath = getProjectWorkspaceEnvPath(slug);
+  if (!envFilePath) return false;
+  const workspaceDir = path.dirname(envFilePath);
+  if (!fs.existsSync(workspaceDir)) return false;
+
+  const validEntries = Object.entries(envMap).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
+  if (validEntries.length > 0) {
+    const content =
+      validEntries.map(([k, v]) => `${k}=${String(v ?? '').replace(/[\r\n]+/g, ' ')}`).join('\n') +
+      '\n';
+    fs.writeFileSync(envFilePath, content, { mode: 0o600 });
+    return true;
+  }
+  if (removeIfEmpty && fs.existsSync(envFilePath)) {
+    fs.unlinkSync(envFilePath);
+    return true;
+  }
+  return false;
+}
 
 export function startBackgroundSchedulers(): void {
   if (schedulerStarted) return;

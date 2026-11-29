@@ -89,6 +89,8 @@ export interface GitHubInspectionResult {
   detectedPorts: number[];
   composeServices: ComposeServiceInfo[];
   envExampleKeys: string[];
+  envFileName: string | null;
+  envEntries: Array<{ key: string; value: string }>;
   rootFiles: string[];
 }
 
@@ -158,20 +160,72 @@ function extractComposeInfo(content: string): { services: ComposeServiceInfo[]; 
   return { services, ports: Array.from(new Set(allPorts)) };
 }
 
-function extractEnvKeys(content: string): string[] {
-  const keys: string[] = [];
-  for (const line of content.split('\n')) {
+export function parseDotEnvEntries(content: string): Array<{ key: string; value: string }> {
+  const map = new Map<string, string>();
+  const normalized = content.replace(/^\uFEFF/, '');
+  for (const line of normalized.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx > 0) {
-      const k = trimmed.slice(0, eqIdx).trim();
-      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-        keys.push(k);
+    const withoutExport = trimmed.replace(/^export\s+/, '');
+    const eqIdx = withoutExport.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const k = withoutExport.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
+    let value = withoutExport.slice(eqIdx + 1).trim();
+    if (value.length >= 2) {
+      if (value.startsWith('"') && value.endsWith('"')) {
+        value = value
+          .slice(1, -1)
+          .replace(/\\n/g, ' ')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\');
+      } else if (value.startsWith("'") && value.endsWith("'")) {
+        value = value.slice(1, -1);
       }
     }
+    map.set(k, value.replace(/[\r\n]+/g, ' '));
   }
-  return Array.from(new Set(keys));
+  return Array.from(map.entries()).map(([key, value]) => ({ key, value }));
+}
+
+const REPO_ENV_CANDIDATES = [
+  '.env',
+  '.env.production',
+  '.env.local.example',
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+];
+
+export async function fetchGitHubRepoEnvEntries(
+  repoUrl: string,
+  branch: string,
+  token?: string,
+): Promise<{ fileName: string | null; entries: Array<{ key: string; value: string }> }> {
+  const { owner, repo } = parseGitHubRepoUrl(repoUrl);
+  const safeBranch = validateBranchName(branch);
+  const headers = githubHeaders(token);
+  const contentsRes = await fetch(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents?ref=${encodeURIComponent(safeBranch)}`,
+    { headers, signal: AbortSignal.timeout(10000) },
+  );
+  if (!contentsRes.ok) {
+    throw new Error(`خواندن فایل‌های مخزن از گیتهاب ناموفق بود (کد ${contentsRes.status}).`);
+  }
+  const rootItems = (await contentsRes.json()) as Array<{ name: string; type: string }>;
+  const rootFiles = Array.isArray(rootItems) ? rootItems.map((i) => i.name) : [];
+
+  for (const candidate of REPO_ENV_CANDIDATES) {
+    if (!rootFiles.includes(candidate)) continue;
+    const envText = await fetchRepoFileText(owner, repo, candidate, safeBranch, token);
+    if (envText !== null) {
+      return {
+        fileName: candidate,
+        entries: parseDotEnvEntries(envText),
+      };
+    }
+  }
+  return { fileName: null, entries: [] };
 }
 
 export async function fetchLatestGitHubCommit(
@@ -274,14 +328,15 @@ export async function inspectGitHubRepo(
     }
   }
 
-  const envCandidate = rootFiles.find((f) => f === '.env.example' || f === '.env.sample');
-  let envExampleKeys: string[] = [];
+  const envCandidate = REPO_ENV_CANDIDATES.find((c) => rootFiles.includes(c)) ?? null;
+  let envEntries: Array<{ key: string; value: string }> = [];
   if (envCandidate) {
     const envText = await fetchRepoFileText(owner, repo, envCandidate, targetBranch, token);
     if (envText) {
-      envExampleKeys = extractEnvKeys(envText);
+      envEntries = parseDotEnvEntries(envText);
     }
   }
+  const envExampleKeys = envEntries.map((e) => e.key);
 
   const latestCommit = await fetchLatestGitHubCommit(canonicalUrl, targetBranch, token);
 
@@ -298,6 +353,8 @@ export async function inspectGitHubRepo(
     detectedPorts: detectedPorts.length > 0 ? detectedPorts : [3000],
     composeServices,
     envExampleKeys,
+    envFileName: envCandidate,
+    envEntries,
     rootFiles: rootFiles.slice(0, 40),
   };
 }
