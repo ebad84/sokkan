@@ -351,12 +351,23 @@ export interface CaddyRouteItem {
   caddyExtraDirectives: string;
 }
 
+export interface HostDiskSnapshot {
+  totalGb: number;
+  usedGb: number;
+  freeGb: number;
+  percent: number;
+  totalBytes: number;
+  usedBytes: number;
+  freeBytes: number;
+}
+
 export interface DockerDiskCategory {
   type: string;
   totalCount: string;
   active: string;
   size: string;
   reclaimable: string;
+  reclaimableBytes?: number;
 }
 
 export interface TemplateEnvField {

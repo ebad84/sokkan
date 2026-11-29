@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -728,6 +729,54 @@ export interface HostMetrics {
   sampledAt: string;
 }
 
+export interface HostDiskSnapshot {
+  totalGb: number;
+  usedGb: number;
+  freeGb: number;
+  percent: number;
+  totalBytes: number;
+  usedBytes: number;
+  freeBytes: number;
+}
+
+export async function getHostDiskSnapshot(targetPath = '/'): Promise<HostDiskSnapshot> {
+  try {
+    const { stdout } = await execFileAsync('df', ['-kP', targetPath], { timeout: 5000 });
+    const lines = stdout.trim().split('\n');
+    if (lines.length >= 2) {
+      const cols = lines[1].trim().split(/\s+/);
+      const totalKb = Number(cols[1] ?? 0);
+      const usedKb = Number(cols[2] ?? 0);
+      const availKb = Number(cols[3] ?? Math.max(0, totalKb - usedKb));
+      if (totalKb > 0) {
+        const totalBytes = totalKb * 1024;
+        const usedBytes = usedKb * 1024;
+        const freeBytes = Math.max(0, availKb * 1024);
+        return {
+          totalGb: Number((totalKb / (1024 * 1024)).toFixed(1)),
+          usedGb: Number((usedKb / (1024 * 1024)).toFixed(1)),
+          freeGb: Number((availKb / (1024 * 1024)).toFixed(1)),
+          percent: Number(((usedKb / totalKb) * 100).toFixed(1)),
+          totalBytes,
+          usedBytes,
+          freeBytes,
+        };
+      }
+    }
+  } catch {
+    // df fallback stays 0 if restricted
+  }
+  return {
+    totalGb: 0,
+    usedGb: 0,
+    freeGb: 0,
+    percent: 0,
+    totalBytes: 0,
+    usedBytes: 0,
+    freeBytes: 0,
+  };
+}
+
 export async function getSystemHostMetrics(): Promise<HostMetrics> {
   const cpus = os.cpus();
   const cpuCores = Math.max(1, cpus.length);
@@ -741,25 +790,7 @@ export async function getSystemHostMetrics(): Promise<HostMetrics> {
   const memUsedMb = Math.round(usedMemBytes / (1024 * 1024));
   const memPercent = Number(((usedMemBytes / Math.max(1, totalMemBytes)) * 100).toFixed(1));
 
-  let diskTotalGb = 0;
-  let diskUsedGb = 0;
-  let diskPercent = 0;
-  try {
-    const { stdout } = await execFileAsync('df', ['-kP', '/'], { timeout: 2500 });
-    const lines = stdout.trim().split('\n');
-    if (lines.length >= 2) {
-      const cols = lines[1].trim().split(/\s+/);
-      const totalKb = Number(cols[1] ?? 0);
-      const usedKb = Number(cols[2] ?? 0);
-      if (totalKb > 0) {
-        diskTotalGb = Number((totalKb / (1024 * 1024)).toFixed(1));
-        diskUsedGb = Number((usedKb / (1024 * 1024)).toFixed(1));
-        diskPercent = Number(((usedKb / totalKb) * 100).toFixed(1));
-      }
-    }
-  } catch {
-    // df fallback stays 0 if restricted
-  }
+  const disk = await getHostDiskSnapshot('/');
 
   return {
     hostname: os.hostname(),
@@ -772,9 +803,9 @@ export async function getSystemHostMetrics(): Promise<HostMetrics> {
     memTotalMb,
     memUsedMb,
     memPercent,
-    diskTotalGb,
-    diskUsedGb,
-    diskPercent,
+    diskTotalGb: disk.totalGb,
+    diskUsedGb: disk.usedGb,
+    diskPercent: disk.percent,
     sampledAt: new Date().toISOString(),
   };
 }
@@ -785,12 +816,43 @@ export interface DockerDiskCategory {
   active: string;
   size: string;
   reclaimable: string;
+  reclaimableBytes: number;
+}
+
+function parseDockerSizeToBytes(raw: string): number {
+  const cleaned = raw.trim().replace(/\s*\([^)]*\)\s*$/, '').trim();
+  const match = cleaned.match(/^([\d.]+)\s*([a-zA-Z]+)$/);
+  if (!match) return 0;
+  const value = Number.parseFloat(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const unit = match[2].toLowerCase();
+  const multipliers: Record<string, number> = {
+    b: 1,
+    kb: 1_000,
+    kib: 1024,
+    mb: 1_000_000,
+    mib: 1024 ** 2,
+    gb: 1_000_000_000,
+    gib: 1024 ** 3,
+    tb: 1_000_000_000_000,
+    tib: 1024 ** 4,
+  };
+  return Math.round(value * (multipliers[unit] ?? 1));
+}
+
+function formatBytesHuman(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  if (bytes >= 1_000) return `${(bytes / 1_000).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
 }
 
 export async function getDockerDiskUsage(): Promise<DockerDiskCategory[]> {
   try {
     const { stdout } = await execFileAsync('docker', ['system', 'df', '--format', '{{json .}}'], {
-      timeout: 8000,
+      timeout: 45_000,
+      maxBuffer: 16 * 1024 * 1024,
     });
     const rows: DockerDiskCategory[] = [];
     for (const line of stdout.trim().split('\n')) {
@@ -803,12 +865,14 @@ export async function getDockerDiskUsage(): Promise<DockerDiskCategory[]> {
           Size?: string;
           Reclaimable?: string;
         };
+        const reclaimableRaw = parsed.Reclaimable ?? '0B';
         rows.push({
           type: parsed.Type ?? '',
           totalCount: parsed.TotalCount ?? '0',
           active: parsed.Active ?? '0',
           size: parsed.Size ?? '0B',
-          reclaimable: parsed.Reclaimable ?? '0B',
+          reclaimable: reclaimableRaw,
+          reclaimableBytes: parseDockerSizeToBytes(reclaimableRaw),
         });
       } catch {
         // Ignore malformed line
@@ -820,16 +884,561 @@ export async function getDockerDiskUsage(): Promise<DockerDiskCategory[]> {
   }
 }
 
-export async function pruneDockerUnused(): Promise<{ reclaimedSummary: string }> {
-  const imgOut = await execFileAsync('docker', ['image', 'prune', '-f'], { timeout: 60_000 });
-  const buildOut = await execFileAsync('docker', ['builder', 'prune', '-f'], { timeout: 60_000 }).catch(
-    () => ({ stdout: '' }),
-  );
-  const lines = [imgOut.stdout, buildOut.stdout]
-    .join('\n')
-    .split('\n')
-    .filter((l) => l.toLowerCase().includes('reclaimed'));
+function extractReclaimedSpace(stdout: string): { text: string; bytes: number } {
+  const lines = stdout.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    const match = line.match(/(?:total\s+reclaimed\s+space|total):\s*([\d.]+\s*[a-zA-Z]+)/i);
+    if (match) {
+      const sizeText = match[1].trim();
+      const bytes = parseDockerSizeToBytes(sizeText);
+      return { text: bytes > 0 ? formatBytesHuman(bytes) : sizeText, bytes };
+    }
+  }
+  return { text: '0 B', bytes: 0 };
+}
+
+function calcDirSizeBytes(dirPath: string): number {
+  let total = 0;
+  const stack: string[] = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      try {
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.isFile()) {
+          total += fs.statSync(full).size;
+        }
+      } catch {
+        // Skip unreadable entry
+      }
+    }
+  }
+  return total;
+}
+
+export function listOrphanWorkspaceDirs(workspacesDir: string, activeSlugs: string[]): string[] {
+  try {
+    const base = path.resolve(workspacesDir);
+    if (!fs.existsSync(base)) return [];
+    const activeSet = new Set(activeSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean));
+    const entries = fs.readdirSync(base, { withFileTypes: true });
+    const orphans: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const name = entry.name.trim();
+      if (!name || name.startsWith('.')) continue;
+      if (!activeSet.has(name.toLowerCase())) {
+        const abs = path.resolve(base, name);
+        if (abs.startsWith(base + path.sep)) {
+          orphans.push(abs);
+        }
+      }
+    }
+    return orphans;
+  } catch {
+    return [];
+  }
+}
+
+export function cleanupOrphanWorkspaces(
+  workspacesDir: string,
+  activeSlugs: string[],
+): { deletedCount: number; bytes: number; text: string } {
+  const orphans = listOrphanWorkspaceDirs(workspacesDir, activeSlugs);
+  let deletedCount = 0;
+  let totalBytes = 0;
+  for (const dir of orphans) {
+    try {
+      totalBytes += calcDirSizeBytes(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+      deletedCount += 1;
+    } catch {
+      // Ignore individual removal errors
+    }
+  }
   return {
-    reclaimedSummary: lines.join(' | ').trim() || 'پاک‌سازی ایمیج‌ها و کش بیلد بلااستفاده انجام شد.',
+    deletedCount,
+    bytes: totalBytes,
+    text: formatBytesHuman(totalBytes),
   };
 }
+
+export interface ProjectTeardownResult {
+  composeDownRan: boolean;
+  removedContainers: number;
+  removedNetworks: number;
+  removedVolumes: number;
+  warnings: string[];
+}
+
+export async function teardownProjectDockerStack(options: {
+  slug: string;
+  workspaceDir?: string | null;
+  composeFileCandidates?: string[];
+  removeVolumes?: boolean;
+}): Promise<ProjectTeardownResult> {
+  const slug = options.slug.trim().toLowerCase();
+  if (!/^[a-z0-9-]+$/.test(slug)) {
+    throw new Error('اسلاگ پروژه نامعتبر است.');
+  }
+
+  const projectName = `sokkan-${slug}`;
+  const removeVolumes = options.removeVolumes === true;
+  const warnings: string[] = [];
+  let composeDownRan = false;
+  let removedContainers = 0;
+  let removedNetworks = 0;
+  let removedVolumes = 0;
+
+  // 1. Run `docker compose -p sokkan-<slug> down --remove-orphans [-v]` on existing compose files
+  const wsDir = options.workspaceDir ? path.resolve(options.workspaceDir) : null;
+  const resolvedFiles: string[] = [];
+  if (wsDir && fs.existsSync(wsDir)) {
+    const seen = new Set<string>();
+    for (const candidate of options.composeFileCandidates ?? []) {
+      const clean = (candidate || '').trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      const abs = path.resolve(wsDir, clean);
+      if (abs.startsWith(wsDir + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        resolvedFiles.push(abs);
+      }
+    }
+  }
+
+  if (resolvedFiles.length > 0 && wsDir) {
+    for (const composeAbsPath of resolvedFiles) {
+      const args = ['compose', '-p', projectName, '-f', composeAbsPath, 'down', '--remove-orphans'];
+      if (removeVolumes) args.push('-v');
+      try {
+        await execFileAsync('docker', args, { cwd: wsDir, timeout: 90_000 });
+        composeDownRan = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`compose down (${path.basename(composeAbsPath)}): ${msg.slice(0, 140)}`);
+      }
+    }
+  } else {
+    // Attempt compose down by project name even if workspace/file is gone
+    const args = ['compose', '-p', projectName, 'down', '--remove-orphans'];
+    if (removeVolumes) args.push('-v');
+    try {
+      await execFileAsync('docker', args, { timeout: 60_000 });
+      composeDownRan = true;
+    } catch {
+      // Expected if no compose stack or older compose plugin requires -f; fallback below handles it
+    }
+  }
+
+  // 2. Guaranteed label-based fallback: remove ANY remaining containers for this compose project
+  try {
+    const { stdout } = await execFileAsync(
+      'docker',
+      ['ps', '-aq', '--filter', `label=com.docker.compose.project=${projectName}`],
+      { timeout: 15_000 },
+    );
+    const ids = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((id) => /^[a-f0-9]{12,64}$/i.test(id));
+    if (ids.length > 0) {
+      await execFileAsync('docker', ['rm', '-f', ...ids], { timeout: 60_000 });
+      removedContainers += ids.length;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`حذف کانتینرهای باقی‌مانده: ${msg.slice(0, 140)}`);
+  }
+
+  // Also ensure single-container Dockerfile deployment (`sokkan-<slug>`) is removed
+  try {
+    await performContainerAction(projectName, 'remove');
+    removedContainers += 1;
+  } catch {
+    // Ignore if already removed or does not exist
+  }
+
+  // 3. Remove orphan compose-owned networks for this project (never touch web/bridge/host/none or Sokkan private networks)
+  try {
+    const { stdout } = await execFileAsync(
+      'docker',
+      [
+        'network',
+        'ls',
+        '--format',
+        '{{.Name}}',
+        '--filter',
+        `label=com.docker.compose.project=${projectName}`,
+      ],
+      { timeout: 15_000 },
+    );
+    const netNames = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(
+        (name) =>
+          /^[a-zA-Z0-9_.-]+$/.test(name) &&
+          !['bridge', 'host', 'none', 'web'].includes(name) &&
+          !name.startsWith('sokkan-net-'),
+      );
+    for (const netName of netNames) {
+      await removeDockerNetwork(netName);
+      removedNetworks += 1;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`حذف شبکه پروژه: ${msg.slice(0, 140)}`);
+  }
+
+  // 4. Optional full volume wipe (`-v` + label-based fallback for volumes belonging to this compose project)
+  if (removeVolumes) {
+    try {
+      const { stdout } = await execFileAsync(
+        'docker',
+        ['volume', 'ls', '-q', '--filter', `label=com.docker.compose.project=${projectName}`],
+        { timeout: 15_000 },
+      );
+      const volumeNames = stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((v) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(v));
+      if (volumeNames.length > 0) {
+        await execFileAsync('docker', ['volume', 'rm', '-f', ...volumeNames], { timeout: 60_000 });
+        removedVolumes += volumeNames.length;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`حذف والیوم‌های پروژه: ${msg.slice(0, 140)}`);
+    }
+  }
+
+  return {
+    composeDownRan,
+    removedContainers,
+    removedNetworks,
+    removedVolumes,
+    warnings,
+  };
+}
+
+export type PruneStepId = 'containers' | 'images' | 'buildCache' | 'workspaces' | 'volumes' | 'refresh';
+
+export interface PruneBreakdown {
+  containers: string;
+  containersBytes: number;
+  containersDeleted: number;
+  images: string;
+  imagesBytes: number;
+  imagesDeleted: number;
+  buildCache: string;
+  buildCacheBytes: number;
+  buildCacheDeleted: number;
+  workspaces: string;
+  workspacesBytes: number;
+  workspacesDeleted: number;
+  volumes: string;
+  volumesBytes: number;
+  volumesDeleted: number;
+  totalReclaimed: string;
+  totalReclaimedBytes: number;
+  hostDiskBefore: HostDiskSnapshot | null;
+  hostDiskAfter: HostDiskSnapshot | null;
+  hostDiskFreed: string;
+  hostDiskFreedBytes: number;
+}
+
+export interface PruneDockerResult {
+  reclaimedSummary: string;
+  breakdown: PruneBreakdown;
+  warnings: string[];
+}
+
+const PRUNE_CMD_TIMEOUT_MS = 300_000;
+const PRUNE_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+
+function extractDockerErrorMessage(data: unknown, fallback: string): string {
+  if (data && typeof data === 'object' && 'message' in data && (data as { message?: unknown }).message) {
+    return String((data as { message: unknown }).message);
+  }
+  if (typeof data === 'string' && data.trim()) {
+    return data.trim().slice(0, 220);
+  }
+  return fallback;
+}
+
+async function pruneContainersApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
+  try {
+    const res = await dockerRequest<{ ContainersDeleted?: string[] | null; SpaceReclaimed?: number }>(
+      'POST',
+      '/containers/prune',
+      undefined,
+      PRUNE_CMD_TIMEOUT_MS,
+    );
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      const bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
+      const deleted = Array.isArray(res.data.ContainersDeleted) ? res.data.ContainersDeleted.length : 0;
+      return { bytes, text: formatBytesHuman(bytes), deleted };
+    }
+    throw new Error(extractDockerErrorMessage(res.data, `HTTP ${res.status}`));
+  } catch {
+    const out = await execFileAsync('docker', ['container', 'prune', '-f'], {
+      timeout: PRUNE_CMD_TIMEOUT_MS,
+      maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+    });
+    const parsed = extractReclaimedSpace(out.stdout);
+    const deleted = out.stdout
+      .split(/\r?\n/)
+      .filter((l) => /^[a-f0-9]{12,64}$/i.test(l.trim())).length;
+    return { bytes: parsed.bytes, text: parsed.text, deleted };
+  }
+}
+
+async function pruneImagesApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
+  // Docker Engine API: filters={"dangling":["false"]} prunes ALL unused images (equivalent to `docker image prune -a`)
+  try {
+    const filters = encodeURIComponent(JSON.stringify({ dangling: ['false'] }));
+    const res = await dockerRequest<{
+      ImagesDeleted?: Array<{ Untagged?: string; Deleted?: string }> | null;
+      SpaceReclaimed?: number;
+    }>('POST', `/images/prune?filters=${filters}`, undefined, PRUNE_CMD_TIMEOUT_MS);
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      const bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
+      const deleted = Array.isArray(res.data.ImagesDeleted)
+        ? res.data.ImagesDeleted.filter((x) => Boolean(x.Deleted || x.Untagged)).length
+        : 0;
+      return { bytes, text: formatBytesHuman(bytes), deleted };
+    }
+    throw new Error(extractDockerErrorMessage(res.data, `HTTP ${res.status}`));
+  } catch {
+    const out = await execFileAsync('docker', ['image', 'prune', '-a', '-f'], {
+      timeout: PRUNE_CMD_TIMEOUT_MS,
+      maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+    });
+    const parsed = extractReclaimedSpace(out.stdout);
+    const deleted = out.stdout
+      .split(/\r?\n/)
+      .filter((l) => /^(deleted|untagged):/i.test(l.trim())).length;
+    return { bytes: parsed.bytes, text: parsed.text, deleted };
+  }
+}
+
+async function pruneBuildCacheApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
+  // Docker Engine API: POST /build/prune?all=true removes all BuildKit & legacy builder cache with exact SpaceReclaimed bytes
+  try {
+    const res = await dockerRequest<{
+      CachesDeleted?: string[] | null;
+      SpaceReclaimed?: number;
+    }>('POST', '/build/prune?all=true', undefined, PRUNE_CMD_TIMEOUT_MS);
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      const bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
+      const deleted = Array.isArray(res.data.CachesDeleted) ? res.data.CachesDeleted.length : 0;
+      return { bytes, text: formatBytesHuman(bytes), deleted };
+    }
+    throw new Error(extractDockerErrorMessage(res.data, `HTTP ${res.status}`));
+  } catch {
+    const out = await execFileAsync('docker', ['builder', 'prune', '-a', '-f'], {
+      timeout: PRUNE_CMD_TIMEOUT_MS,
+      maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+    });
+    const parsed = extractReclaimedSpace(out.stdout);
+    const deleted = out.stdout
+      .split(/\r?\n/)
+      .filter((l) => /^[a-z0-9]{12,}$/i.test(l.trim())).length;
+    return { bytes: parsed.bytes, text: parsed.text, deleted };
+  }
+}
+
+async function pruneVolumesApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
+  // Docker Engine API >= 1.42 supports filters={"all":["true"]} to prune both anonymous & named unused volumes
+  try {
+    const allFilters = encodeURIComponent(JSON.stringify({ all: ['true'] }));
+    let res = await dockerRequest<{
+      VolumesDeleted?: string[] | null;
+      SpaceReclaimed?: number;
+    }>('POST', `/volumes/prune?filters=${allFilters}`, undefined, PRUNE_CMD_TIMEOUT_MS);
+
+    if (res.status === 400) {
+      // Older Docker daemon (< 23) does not accept the `all` filter — fall back to anonymous unused volumes
+      res = await dockerRequest<{
+        VolumesDeleted?: string[] | null;
+        SpaceReclaimed?: number;
+      }>('POST', '/volumes/prune', undefined, PRUNE_CMD_TIMEOUT_MS);
+    }
+
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      const bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
+      const deleted = Array.isArray(res.data.VolumesDeleted) ? res.data.VolumesDeleted.length : 0;
+      return { bytes, text: formatBytesHuman(bytes), deleted };
+    }
+    throw new Error(extractDockerErrorMessage(res.data, `HTTP ${res.status}`));
+  } catch {
+    try {
+      const volOut = await execFileAsync('docker', ['volume', 'prune', '-a', '-f'], {
+        timeout: PRUNE_CMD_TIMEOUT_MS,
+        maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+      });
+      const parsed = extractReclaimedSpace(volOut.stdout);
+      return { bytes: parsed.bytes, text: parsed.text, deleted: 0 };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unknown (shorthand )?flag|flag provided but not defined/i.test(msg)) {
+        const volOut = await execFileAsync('docker', ['volume', 'prune', '-f'], {
+          timeout: PRUNE_CMD_TIMEOUT_MS,
+          maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+        });
+        const parsed = extractReclaimedSpace(volOut.stdout);
+        return { bytes: parsed.bytes, text: parsed.text, deleted: 0 };
+      }
+      throw err;
+    }
+  }
+}
+
+export async function pruneDockerUnused(options?: {
+  mode?: 'standard' | 'volumes';
+  workspacesDir?: string;
+  activeProjectSlugs?: string[];
+  onStep?: (step: PruneStepId, label: string) => void;
+}): Promise<PruneDockerResult> {
+  const mode = options?.mode === 'volumes' ? 'volumes' : 'standard';
+  const onStep = options?.onStep;
+  const warnings: string[] = [];
+
+  const hostDiskBefore = await getHostDiskSnapshot('/');
+
+  let containersRec = { text: '0 B', bytes: 0, deleted: 0 };
+  let imagesRec = { text: '0 B', bytes: 0, deleted: 0 };
+  let buildCacheRec = { text: '0 B', bytes: 0, deleted: 0 };
+  let workspacesRec = { text: '0 B', bytes: 0, deleted: 0 };
+  let volumesRec = { text: '0 B', bytes: 0, deleted: 0 };
+
+  if (mode === 'volumes') {
+    onStep?.('volumes', 'پاک‌سازی والیوم‌های بدون کانتینر...');
+    try {
+      volumesRec = await pruneVolumesApiOrCli();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`پاک‌سازی والیوم‌های بدون استفاده ناموفق بود: ${msg}`);
+    }
+  } else {
+    const stepErrors: string[] = [];
+
+    // Step 1: Remove stopped containers first so their referenced image layers can be freed
+    onStep?.('containers', 'پاک‌سازی کانتینرهای متوقف‌شده...');
+    try {
+      containersRec = await pruneContainersApiOrCli();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      stepErrors.push(`کانتینرها: ${msg}`);
+      warnings.push(`خطا در پاک‌سازی کانتینرهای متوقف: ${msg}`);
+    }
+
+    // Step 2: Remove all unused images (including tagged old versions, not just dangling)
+    onStep?.('images', 'پاک‌سازی ایمیج‌های بلااستفاده...');
+    try {
+      imagesRec = await pruneImagesApiOrCli();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      stepErrors.push(`ایمیج‌ها: ${msg}`);
+      warnings.push(`خطا در پاک‌سازی ایمیج‌های بلااستفاده: ${msg}`);
+    }
+
+    // Step 3: Remove full BuildKit / Docker build cache (exact byte reporting, no 1MB buffer limit)
+    onStep?.('buildCache', 'پاک‌سازی کامل کش بیلد (BuildKit)...');
+    try {
+      buildCacheRec = await pruneBuildCacheApiOrCli();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      stepErrors.push(`کش بیلد: ${msg}`);
+      warnings.push(`خطا در پاک‌سازی کش بیلد: ${msg}`);
+    }
+
+    // Step 4: Clean orphan workspace directories left behind by previously deleted projects
+    if (options?.workspacesDir) {
+      onStep?.('workspaces', 'پاک‌سازی فضاهای کاری یتیم پروژه‌های حذف‌شده...');
+      try {
+        const ws = cleanupOrphanWorkspaces(
+          options.workspacesDir,
+          options.activeProjectSlugs ?? [],
+        );
+        workspacesRec = { text: ws.text, bytes: ws.bytes, deleted: ws.deletedCount };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`خطا در پاک‌سازی فضاهای کاری یتیم: ${msg}`);
+      }
+    }
+
+    if (stepErrors.length === 3) {
+      throw new Error(`پاک‌سازی فضای داکر با خطا مواجه شد: ${stepErrors.join(' | ')}`);
+    }
+  }
+
+  const hostDiskAfter = await getHostDiskSnapshot('/');
+  const hostDiskFreedBytes =
+    hostDiskBefore.totalBytes > 0 && hostDiskAfter.totalBytes > 0
+      ? Math.max(0, hostDiskAfter.freeBytes - hostDiskBefore.freeBytes)
+      : 0;
+  const hostDiskFreed = formatBytesHuman(hostDiskFreedBytes);
+
+  const totalReclaimedBytes =
+    containersRec.bytes +
+    imagesRec.bytes +
+    buildCacheRec.bytes +
+    workspacesRec.bytes +
+    volumesRec.bytes;
+  const effectiveFreedBytes = Math.max(totalReclaimedBytes, hostDiskFreedBytes);
+
+  const summaryParts: string[] = [];
+  if (mode === 'volumes') {
+    summaryParts.push(`والیوم‌ها: ${volumesRec.text}`);
+  } else {
+    summaryParts.push(`کانتینرها: ${containersRec.text}`);
+    summaryParts.push(`ایمیج‌ها: ${imagesRec.text}`);
+    summaryParts.push(`کش بیلد: ${buildCacheRec.text}`);
+    if (workspacesRec.deleted > 0 || workspacesRec.bytes > 0) {
+      summaryParts.push(`فضاهای کاری یتیم: ${workspacesRec.text}`);
+    }
+  }
+
+  return {
+    reclaimedSummary:
+      effectiveFreedBytes > 0
+        ? `مجموع فضای آزادشده: ${formatBytesHuman(effectiveFreedBytes)} (${summaryParts.join(' · ')})`
+        : `پاک‌سازی انجام شد — فضای قابل آزادسازی جدیدی وجود نداشت (${summaryParts.join(' · ')})`,
+    breakdown: {
+      containers: containersRec.text,
+      containersBytes: containersRec.bytes,
+      containersDeleted: containersRec.deleted,
+      images: imagesRec.text,
+      imagesBytes: imagesRec.bytes,
+      imagesDeleted: imagesRec.deleted,
+      buildCache: buildCacheRec.text,
+      buildCacheBytes: buildCacheRec.bytes,
+      buildCacheDeleted: buildCacheRec.deleted,
+      workspaces: workspacesRec.text,
+      workspacesBytes: workspacesRec.bytes,
+      workspacesDeleted: workspacesRec.deleted,
+      volumes: volumesRec.text,
+      volumesBytes: volumesRec.bytes,
+      volumesDeleted: volumesRec.deleted,
+      totalReclaimed: formatBytesHuman(effectiveFreedBytes),
+      totalReclaimedBytes: effectiveFreedBytes,
+      hostDiskBefore: hostDiskBefore.totalBytes > 0 ? hostDiskBefore : null,
+      hostDiskAfter: hostDiskAfter.totalBytes > 0 ? hostDiskAfter : null,
+      hostDiskFreed,
+      hostDiskFreedBytes,
+    },
+    warnings,
+  };
+}
+

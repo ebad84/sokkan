@@ -209,6 +209,14 @@ function resolveProjectWorkspace(slug: string): string {
   return target;
 }
 
+export function resolveProjectWorkspacePath(slug: string): string | null {
+  try {
+    return resolveProjectWorkspace(slug);
+  } catch {
+    return null;
+  }
+}
+
 export function cleanupProjectWorkspace(slug: string): void {
   try {
     const workspaceDir = resolveProjectWorkspace(slug);

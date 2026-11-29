@@ -480,7 +480,9 @@ export function ProjectsPage({
   const liveNowMs = useLiveNow(hasBuildingProject);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteTargetProject, setDeleteTargetProject] = useState<Project | null>(null);
+  const [deleteRemoveVolumes, setDeleteRemoveVolumes] = useState(false);
+  const [deletingProject, setDeletingProject] = useState(false);
   const [actionError, setActionError] = useState('');
   const [deployingId, setDeployingId] = useState<string | null>(null);
 
@@ -842,14 +844,28 @@ export function ProjectsPage({
     }
   };
 
-  const handleDeleteProject = async (projectId: string) => {
+  const openDeleteModal = (project: Project) => {
+    setDeleteTargetProject(project);
+    setDeleteRemoveVolumes(false);
+    setActionError('');
+  };
+
+  const handleDeleteProject = async () => {
+    if (!deleteTargetProject) return;
+    setDeletingProject(true);
     setActionError('');
     try {
-      await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
-      setConfirmDeleteId(null);
+      const qs = deleteRemoveVolumes ? '?removeVolumes=1' : '';
+      await apiFetch(`/api/projects/${encodeURIComponent(deleteTargetProject.id)}${qs}`, {
+        method: 'DELETE',
+      });
+      setDeleteTargetProject(null);
+      setDeleteRemoveVolumes(false);
       onRefresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'حذف پروژه ناموفق بود');
+    } finally {
+      setDeletingProject(false);
     }
   };
 
@@ -1480,33 +1496,14 @@ export function ProjectsPage({
                       تنظیمات و Webhook
                     </button>
 
-                    {confirmDeleteId === p.id ? (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteProject(p.id)}
-                          className="px-3 py-2 text-xs font-medium bg-red-500 text-white rounded-lg cursor-pointer whitespace-nowrap"
-                        >
-                          تایید حذف
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="px-2.5 py-2 text-xs font-medium text-slate-300 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer whitespace-nowrap"
-                        >
-                          انصراف
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(p.id)}
-                        title="حذف پروژه"
-                        className="p-2 text-red-400 bg-[#0B0F17] border border-[#1F2937] hover:border-red-500/40 rounded-lg cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => openDeleteModal(p)}
+                      title="حذف پروژه"
+                      className="p-2 text-red-400 bg-[#0B0F17] border border-[#1F2937] hover:border-red-500/40 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
                 {isProjectBuilding && latestDep && (
@@ -2338,6 +2335,85 @@ export function ProjectsPage({
                   className="px-4 py-2 bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg cursor-pointer"
                 >
                   {envModalSaving ? 'در حال اعمال...' : 'ذخیره و دیپلوی مجدد'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Delete Project Confirmation Modal */}
+      {deleteTargetProject && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#111827] border border-red-500/30 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#1F2937] flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-400">
+                <Trash2 className="w-4 h-4" />
+                <h2 className="text-sm font-semibold text-slate-100">حذف پروژه</h2>
+              </div>
+              <button
+                type="button"
+                disabled={deletingProject}
+                onClick={() => setDeleteTargetProject(null)}
+                className="text-slate-400 hover:text-slate-100 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <p className="text-slate-300 leading-relaxed">
+                آیا از حذف پروژه <span className="font-semibold text-slate-100">«{deleteTargetProject.name}»</span>{' '}
+                (<span className="font-mono text-sky-300">{deleteTargetProject.slug}</span>) مطمئن هستید؟
+              </p>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                تمام کانتینرهای پروژه (از جمله کانتینرهای فرعی Compose مانند دیتابیس و API)، شبکه داخلی پروژه، مسیر Caddy و پوشه فضای کاری حذف خواهند شد.
+              </p>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#0B0F17] border border-[#1F2937] hover:border-red-500/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteRemoveVolumes}
+                  disabled={deletingProject}
+                  onChange={(e) => setDeleteRemoveVolumes(e.target.checked)}
+                  className="accent-red-500 mt-0.5"
+                />
+                <span className="space-y-1">
+                  <span className="block font-medium text-slate-200">
+                    حذف کامل والیوم‌ها و دیتابیس پروژه (<span className="font-mono text-red-300">-v</span>)
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-relaxed">
+                    در صورت فعال بودن، تمام والیوم‌های داکر متعلق به این پروژه (مانند دیتای Postgres و فایل‌های آپلود) برای همیشه پاک می‌شوند و در نصب مجدد، دیتای قبلی برنمی‌گردد.
+                  </span>
+                </span>
+              </label>
+
+              {deleteRemoveVolumes && (
+                <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-[11px] text-red-300">
+                  هشدار: این عملیات غیرقابل بازگشت است و تمام داده‌های ذخیره‌شده در والیوم‌های این پروژه حذف می‌شوند.
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-[#1F2937] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={deletingProject}
+                  onClick={() => setDeleteTargetProject(null)}
+                  className="px-3.5 py-2 text-slate-300 hover:text-slate-100 cursor-pointer disabled:opacity-50"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingProject}
+                  onClick={() => void handleDeleteProject()}
+                  className="px-4 py-2 bg-red-500 hover:bg-red-400 disabled:opacity-50 text-white font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer"
+                >
+                  {deletingProject && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {deletingProject
+                    ? 'در حال حذف کامل...'
+                    : deleteRemoveVolumes
+                      ? 'حذف پروژه و والیوم‌ها'
+                      : 'تایید حذف پروژه'}
                 </button>
               </div>
             </div>

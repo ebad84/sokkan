@@ -1,7 +1,96 @@
-import { Box, HardDrive, Play, RefreshCw, RotateCcw, Search, Square, Terminal, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Box,
+  CheckCircle2,
+  Clock,
+  HardDrive,
+  Loader2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { apiFetch } from '../api';
-import type { DockerContainer, DockerDiskCategory, NavTab } from '../types';
+import { apiFetch, getAuthToken } from '../api';
+import type { DockerContainer, DockerDiskCategory, HostDiskSnapshot, NavTab } from '../types';
+
+type PruneStepId = 'containers' | 'images' | 'buildCache' | 'workspaces' | 'volumes' | 'refresh';
+
+interface PruneBreakdown {
+  containers: string;
+  containersBytes: number;
+  containersDeleted: number;
+  images: string;
+  imagesBytes: number;
+  imagesDeleted: number;
+  buildCache: string;
+  buildCacheBytes: number;
+  buildCacheDeleted: number;
+  workspaces: string;
+  workspacesBytes: number;
+  workspacesDeleted: number;
+  volumes: string;
+  volumesBytes: number;
+  volumesDeleted: number;
+  totalReclaimed: string;
+  totalReclaimedBytes: number;
+  hostDiskBefore: HostDiskSnapshot | null;
+  hostDiskAfter: HostDiskSnapshot | null;
+  hostDiskFreed: string;
+  hostDiskFreedBytes: number;
+}
+
+interface PruneResultPayload {
+  ok: boolean;
+  mode: 'standard' | 'volumes';
+  reclaimedSummary: string;
+  breakdown: PruneBreakdown;
+  warnings?: string[];
+  categories: DockerDiskCategory[];
+  hostDisk?: HostDiskSnapshot | null;
+  orphanWorkspacesCount?: number;
+}
+
+const STANDARD_PRUNE_STEPS: Array<{ id: PruneStepId; label: string }> = [
+  { id: 'containers', label: 'کانتینرهای متوقف' },
+  { id: 'images', label: 'ایمیج‌های بلااستفاده' },
+  { id: 'buildCache', label: 'کش بیلد' },
+  { id: 'workspaces', label: 'فضاهای کاری یتیم' },
+  { id: 'refresh', label: 'آزادسازی و آمار' },
+];
+
+const VOLUME_PRUNE_STEPS: Array<{ id: PruneStepId; label: string }> = [
+  { id: 'volumes', label: 'والیوم‌های بدون کانتینر' },
+  { id: 'refresh', label: 'آزادسازی و آمار' },
+];
+
+function formatDockerCategoryLabel(type: string): string {
+  const key = type.trim().toLowerCase();
+  if (key === 'images') return 'ایمیج‌ها';
+  if (key === 'containers') return 'کانتینرها';
+  if (key === 'local volumes') return 'والیوم‌ها';
+  if (key === 'build cache') return 'کش بیلد';
+  return type;
+}
+
+function hasReclaimableSpace(cat: DockerDiskCategory): boolean {
+  if (typeof cat.reclaimableBytes === 'number') {
+    return cat.reclaimableBytes > 0;
+  }
+  const clean = (cat.reclaimable || '').trim();
+  return Boolean(clean) && !/^0(\.0+)?\s*b\b/i.test(clean);
+}
+
+function formatTimerClock(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 interface ContainersPageProps {
   isAdmin: boolean;
@@ -29,54 +118,190 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
     Record<string, { cpuPercent: number; memUsedMb: number; memLimitMb: number; memPercent: number }>
   >({});
   const [diskCategories, setDiskCategories] = useState<DockerDiskCategory[]>([]);
-  const [pruning, setPruning] = useState(false);
+  const [hostDisk, setHostDisk] = useState<HostDiskSnapshot | null>(null);
+  const [orphanWorkspacesCount, setOrphanWorkspacesCount] = useState(0);
+  const [diskLoading, setDiskLoading] = useState(false);
+  const [pruningMode, setPruningMode] = useState<'standard' | 'volumes' | null>(null);
+  const [pruneStep, setPruneStep] = useState<PruneStepId | null>(null);
+  const [pruneStepLabel, setPruneStepLabel] = useState('');
+  const [pruneElapsedSec, setPruneElapsedSec] = useState(0);
   const [confirmPrune, setConfirmPrune] = useState(false);
-  const [pruneNotice, setPruneNotice] = useState('');
+  const [confirmVolumePrune, setConfirmVolumePrune] = useState(false);
+  const [pruneResult, setPruneResult] = useState<PruneResultPayload | null>(null);
 
-  const loadContainers = useCallback(async () => {
-    setLoading(true);
-    setError('');
+  const loadDiskUsage = useCallback(async () => {
+    if (!isAdmin) return;
+    setDiskLoading(true);
     try {
-      const resPromise = apiFetch<{ dockerAvailable: boolean; containers: DockerContainer[] }>(
-        '/api/containers',
-      );
-      const dfPromise = isAdmin
-        ? apiFetch<{ dockerAvailable: boolean; categories: DockerDiskCategory[] }>(
-            '/api/docker/disk-usage',
-          ).catch(() => ({ dockerAvailable: false, categories: [] }))
-        : Promise.resolve({ dockerAvailable: false, categories: [] as DockerDiskCategory[] });
-
-      const [res, df] = await Promise.all([resPromise, dfPromise]);
-      setDockerAvailable(res.dockerAvailable);
-      setContainers(res.containers);
-      setDiskCategories(df.categories);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'خطا در خواندن کانتینرهای داکر');
+      const df = await apiFetch<{
+        dockerAvailable: boolean;
+        categories: DockerDiskCategory[];
+        hostDisk?: HostDiskSnapshot | null;
+        orphanWorkspacesCount?: number;
+      }>('/api/docker/disk-usage');
+      setDiskCategories(df.categories ?? []);
+      setHostDisk(df.hostDisk && df.hostDisk.totalGb > 0 ? df.hostDisk : null);
+      setOrphanWorkspacesCount(df.orphanWorkspacesCount ?? 0);
+    } catch {
+      // Keep last known stats if docker system df times out
     } finally {
-      setLoading(false);
+      setDiskLoading(false);
     }
   }, [isAdmin]);
 
+  const loadContainers = useCallback(
+    async (withDiskRefresh = true) => {
+      setLoading(true);
+      setError('');
+      try {
+        const res = await apiFetch<{ dockerAvailable: boolean; containers: DockerContainer[] }>(
+          '/api/containers',
+        );
+        setDockerAvailable(res.dockerAvailable);
+        setContainers(res.containers);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'خطا در خواندن کانتینرهای داکر');
+      } finally {
+        setLoading(false);
+      }
+      if (withDiskRefresh && isAdmin) {
+        void loadDiskUsage();
+      }
+    },
+    [isAdmin, loadDiskUsage],
+  );
+
   useEffect(() => {
-    void loadContainers();
+    void loadContainers(true);
   }, [loadContainers]);
 
-  const handlePruneDocker = async () => {
-    setPruning(true);
+  useEffect(() => {
+    if (!pruningMode) return;
+    setPruneElapsedSec(0);
+    const interval = setInterval(() => {
+      setPruneElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [pruningMode]);
+
+  const handlePruneDocker = async (mode: 'standard' | 'volumes') => {
+    setPruningMode(mode);
+    setPruneStep(mode === 'volumes' ? 'volumes' : 'containers');
+    setPruneStepLabel(
+      mode === 'volumes' ? 'شروع پاک‌سازی والیوم‌های بدون کانتینر...' : 'شروع پاک‌سازی کانتینرهای متوقف‌شده...',
+    );
     setError('');
-    setPruneNotice('');
+    setPruneResult(null);
+    setConfirmPrune(false);
+    setConfirmVolumePrune(false);
+
     try {
-      const res = await apiFetch<{ reclaimedSummary: string; categories: DockerDiskCategory[] }>(
-        '/api/docker/prune',
-        { method: 'POST' },
-      );
-      setDiskCategories(res.categories);
-      setPruneNotice(res.reclaimedSummary);
-      setConfirmPrune(false);
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      const token = getAuthToken();
+      if (token) {
+        headers.set('X-Panel-Token', token);
+      }
+
+      const res = await fetch('/api/docker/prune?stream=1', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ mode }),
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        let msg = `خطای سرور (${res.status})`;
+        try {
+          const parsed = JSON.parse(text) as { error?: string };
+          if (parsed.error) msg = parsed.error;
+        } catch {
+          if (text.trim()) msg = text.trim();
+        }
+        throw new Error(msg);
+      }
+
+      let finalPayload: PruneResultPayload | null = null;
+
+      const processStreamLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        let evt: {
+          type?: 'step' | 'done' | 'error' | 'ping';
+          step?: PruneStepId;
+          label?: string;
+          result?: PruneResultPayload;
+          error?: string;
+        };
+        try {
+          evt = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (evt.type === 'ping') {
+          return;
+        }
+        if (evt.type === 'step' && evt.step) {
+          setPruneStep(evt.step);
+          if (evt.label) setPruneStepLabel(evt.label);
+        } else if (evt.type === 'done' && evt.result) {
+          finalPayload = evt.result;
+        } else if (evt.type === 'error') {
+          throw new Error(evt.error || 'پاک‌سازی فضای داکر با خطا مواجه شد.');
+        }
+      };
+
+      if (res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            processStreamLine(rawLine);
+          }
+        }
+        if (buffer.trim()) {
+          processStreamLine(buffer);
+        }
+      } else {
+        const rawText = await res.text();
+        for (const rawLine of rawText.split('\n')) {
+          processStreamLine(rawLine);
+        }
+      }
+
+      if (!finalPayload) {
+        throw new Error(
+          'اتصال پاک‌سازی پیش از دریافت نتیجه نهایی قطع شد. لطفاً آمار دیسک را بروزرسانی و بررسی کنید.',
+        );
+      }
+
+      const doneResult: PruneResultPayload = finalPayload;
+      setDiskCategories(doneResult.categories ?? []);
+      if (doneResult.hostDisk && doneResult.hostDisk.totalGb > 0) {
+        setHostDisk(doneResult.hostDisk);
+      }
+      if (typeof doneResult.orphanWorkspacesCount === 'number') {
+        setOrphanWorkspacesCount(doneResult.orphanWorkspacesCount);
+      }
+      setPruneResult(doneResult);
+      await loadContainers(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'پاک‌سازی کش داکر ناموفق بود');
+      void loadDiskUsage();
     } finally {
-      setPruning(false);
+      setPruningMode(null);
+      setPruneStep(null);
+      setPruneStepLabel('');
     }
   };
 
@@ -162,62 +387,365 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
       )}
 
       {dockerAvailable && isAdmin && (
-        <div className="bg-[#111827] border border-[#1F2937] rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-              <HardDrive className="w-4 h-4 text-sky-400" />
-              <span>مصرف فضای دیسک داکر و پاک‌سازی کش بیلد</span>
-            </div>
-            {diskCategories.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400 font-mono tabular-nums">
-                {diskCategories.map((cat, idx) => (
-                  <span key={cat.type} className="inline-flex items-center gap-1.5">
-                    {idx > 0 && <span className="text-slate-600">·</span>}
-                    <span className="text-slate-300">{cat.type}:</span>
-                    <span>{cat.size}</span>
-                    {cat.reclaimable && cat.reclaimable !== '0B' && (
-                      <span className="text-amber-400">({cat.reclaimable} قابل آزادسازی)</span>
-                    )}
+        <div
+          className={`bg-[#111827] border rounded-xl p-4 space-y-3.5 transition-colors ${
+            pruningMode
+              ? 'border-amber-500/40'
+              : pruneResult
+                ? 'border-emerald-500/35'
+                : 'border-[#1F2937]'
+          }`}
+        >
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-2 min-w-0 flex-1">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-200 flex-wrap">
+                {pruningMode ? (
+                  <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
+                ) : (
+                  <HardDrive className="w-4 h-4 text-sky-400" />
+                )}
+                <span>مصرف فضای دیسک سرور و پاک‌سازی داکر</span>
+                <button
+                  type="button"
+                  disabled={diskLoading || pruningMode !== null}
+                  onClick={() => void loadDiskUsage()}
+                  title="بروزرسانی آمار فضای دیسک"
+                  className="p-1 text-slate-400 hover:text-slate-200 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${diskLoading ? 'animate-spin text-sky-400' : ''}`} />
+                </button>
+                {orphanWorkspacesCount > 0 && (
+                  <span className="text-[11px] font-normal px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/25 text-amber-300">
+                    {orphanWorkspacesCount} پوشه کاری یتیم قابل پاک‌سازی
                   </span>
-                ))}
+                )}
               </div>
-            ) : (
-              <p className="text-xs text-slate-400">
-                پاک‌سازی ایمن ایمیج‌های بلااستفاده و کش بیلد (کانتینرهای فعال و Volumeها دست‌نخورده می‌مانند).
-              </p>
-            )}
-            {pruneNotice && <p className="text-xs text-emerald-400 font-mono">{pruneNotice}</p>}
+
+              {hostDisk && hostDisk.totalGb > 0 && (
+                <div className="space-y-1 max-w-xl">
+                  <div className="flex items-center justify-between text-[11px] text-slate-300 font-mono tabular-nums">
+                    <span className="font-sans text-slate-400">
+                      فضای آزاد سرور:{' '}
+                      <strong className="text-slate-100 font-mono">{hostDisk.freeGb} GB</strong> از{' '}
+                      <span className="font-mono">{hostDisk.totalGb} GB</span>
+                    </span>
+                    <span
+                      className={
+                        hostDisk.percent >= 90
+                          ? 'text-red-400 font-semibold'
+                          : hostDisk.percent >= 75
+                            ? 'text-amber-400 font-semibold'
+                            : 'text-emerald-400'
+                      }
+                    >
+                      {hostDisk.usedGb} GB ({hostDisk.percent}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full bg-[#0B0F17] border border-[#1F2937] rounded-full overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        hostDisk.percent >= 90
+                          ? 'bg-red-500'
+                          : hostDisk.percent >= 75
+                            ? 'bg-amber-400'
+                            : 'bg-sky-400'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(2, hostDisk.percent))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {diskCategories.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 font-mono tabular-nums">
+                  {diskCategories.map((cat, idx) => (
+                    <span key={cat.type} className="inline-flex items-center gap-1.5">
+                      {idx > 0 && <span className="text-slate-600">·</span>}
+                      <span className="text-slate-300 font-sans">{formatDockerCategoryLabel(cat.type)}:</span>
+                      <span>{cat.size}</span>
+                      {hasReclaimableSpace(cat) && (
+                        <span className="text-amber-400">({cat.reclaimable} قابل آزادسازی)</span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              ) : diskLoading ? (
+                <p className="text-xs text-slate-400 flex items-center gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                  در حال محاسبه مصرف فضای داکر...
+                </p>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  پاک‌سازی کانتینرهای متوقف‌شده، تمام ایمیج‌های بلااستفاده، کش بیلد و فضاهای کاری یتیم (کانتینرهای فعال و والیوم‌ها دست‌نخورده می‌مانند).
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {confirmPrune ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={pruningMode !== null}
+                    onClick={() => void handlePruneDocker('standard')}
+                    className="px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 rounded-lg cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    تایید پاک‌سازی کامل کش و ایمیج
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPrune(false)}
+                    className="px-2.5 py-2 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    انصراف
+                  </button>
+                </div>
+              ) : confirmVolumePrune ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={pruningMode !== null}
+                    onClick={() => void handlePruneDocker('volumes')}
+                    className="px-3.5 py-2 text-xs font-semibold bg-red-500 hover:bg-red-400 disabled:opacity-50 text-white rounded-lg cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    تایید حذف والیوم‌های بدون کانتینر
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmVolumePrune(false)}
+                    className="px-2.5 py-2 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    انصراف
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={pruningMode !== null}
+                    onClick={() => {
+                      setConfirmVolumePrune(false);
+                      setConfirmPrune(true);
+                    }}
+                    className="px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0B0F17] border border-[#1F2937] hover:border-amber-500/40 disabled:opacity-50 rounded-lg cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+                  >
+                    {pruningMode === 'standard' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    {pruningMode === 'standard' ? 'در حال پاک‌سازی...' : 'پاک‌سازی کش و ایمیج‌ها'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pruningMode !== null}
+                    onClick={() => {
+                      setConfirmPrune(false);
+                      setConfirmVolumePrune(true);
+                    }}
+                    title="حذف والیوم‌های بدون کانتینر"
+                    className="px-3 py-2 text-xs font-medium text-red-300 bg-[#0B0F17] border border-[#1F2937] hover:border-red-500/40 disabled:opacity-50 rounded-lg cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+                  >
+                    {pruningMode === 'volumes' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-red-400" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    حذف والیوم‌های یتیم
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {confirmPrune ? (
-              <>
+          {confirmPrune && !pruningMode && (
+            <div className="bg-amber-500/10 border border-amber-500/25 rounded-lg px-3.5 py-2.5 text-[11px] text-amber-200 leading-relaxed">
+              کانتینرهای متوقف‌شده، تمام ایمیج‌های بلااستفاده، کل کش بیلد و پوشه‌های کاری باقی‌مانده از پروژه‌های حذف‌شده پاک می‌شوند. کانتینرهای در حال اجرا، شبکه‌های خصوصی و والیوم‌ها دست‌نخورده می‌مانند.
+            </div>
+          )}
+
+          {confirmVolumePrune && !pruningMode && (
+            <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-3.5 py-2.5 text-[11px] text-red-300 leading-relaxed flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+              <span>
+                هشدار: تمام والیوم‌هایی که به هیچ کانتینری متصل نیستند (از جمله دیتابیس پروژه‌ها یا سرویس‌های حذف‌شده) برای همیشه پاک می‌شوند. والیوم کانتینرهای موجود حذف نمی‌شود.
+              </span>
+            </div>
+          )}
+
+          {/* Live Animated Prune Progress Panel */}
+          {pruningMode && (() => {
+            const steps = pruningMode === 'volumes' ? VOLUME_PRUNE_STEPS : STANDARD_PRUNE_STEPS;
+            const activeIdx = Math.max(
+              0,
+              steps.findIndex((s) => s.id === pruneStep),
+            );
+            const progressPct = Math.round(((activeIdx + 0.5) / steps.length) * 100);
+            return (
+              <div className="bg-[#0B0F17] border border-amber-500/30 rounded-lg p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                    <span className="text-slate-100 font-medium truncate">
+                      {pruneStepLabel || 'در حال پاک‌سازی فضای داکر...'}
+                    </span>
+                  </div>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                    <Clock className="w-3 h-3" />
+                    {formatTimerClock(pruneElapsedSec)}
+                  </span>
+                </div>
+
+                {/* Animated progress bar */}
+                <div className="h-1.5 w-full bg-[#1F2937] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-l from-amber-400 via-sky-400 to-emerald-400 rounded-full transition-all duration-500 animate-pulse"
+                    style={{ width: `${Math.max(15, Math.min(95, progressPct))}%` }}
+                  />
+                </div>
+
+                {/* Step chips */}
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  {steps.map((step, idx) => {
+                    const isDone = idx < activeIdx;
+                    const isCurrent = idx === activeIdx;
+                    return (
+                      <div key={step.id} className="flex items-center gap-1.5">
+                        {idx > 0 && <span className="text-slate-600">←</span>}
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition-colors ${
+                            isDone
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                              : isCurrent
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 font-medium'
+                                : 'bg-[#111827] border-[#1F2937] text-slate-500'
+                          }`}
+                        >
+                          {isDone ? (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                          ) : isCurrent ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+                          ) : (
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-600" />
+                          )}
+                          {step.label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Success Breakdown Summary */}
+          {!pruningMode && pruneResult && (
+            <div className="bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>{pruneResult.reclaimedSummary}</span>
+                </div>
                 <button
                   type="button"
-                  disabled={pruning}
-                  onClick={handlePruneDocker}
-                  className="px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg cursor-pointer whitespace-nowrap"
+                  onClick={() => setPruneResult(null)}
+                  className="text-slate-400 hover:text-slate-200 cursor-pointer"
                 >
-                  {pruning ? 'در حال پاک‌سازی...' : 'تایید پاک‌سازی ایمن'}
+                  <X className="w-3.5 h-3.5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmPrune(false)}
-                  className="px-3 py-2 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  انصراف
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmPrune(true)}
-                className="px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0B0F17] border border-[#1F2937] hover:border-amber-500/40 rounded-lg cursor-pointer whitespace-nowrap"
-              >
-                پاک‌سازی کش و ایمیج‌های قدیمی
-              </button>
-            )}
-          </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] font-mono tabular-nums">
+                {pruneResult.mode === 'volumes' ? (
+                  <div className="bg-[#0B0F17]/80 border border-emerald-500/20 rounded-md px-2.5 py-1.5 sm:col-span-2">
+                    <div className="text-slate-400 font-sans text-[10px]">
+                      والیوم‌های یتیم
+                      {pruneResult.breakdown.volumesDeleted > 0
+                        ? ` (${pruneResult.breakdown.volumesDeleted} مورد)`
+                        : ''}
+                    </div>
+                    <div className="text-emerald-300 font-semibold mt-0.5">
+                      {pruneResult.breakdown.volumes}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="bg-[#0B0F17]/80 border border-emerald-500/20 rounded-md px-2.5 py-1.5">
+                      <div className="text-slate-400 font-sans text-[10px]">
+                        کانتینرهای متوقف
+                        {pruneResult.breakdown.containersDeleted > 0
+                          ? ` (${pruneResult.breakdown.containersDeleted})`
+                          : ''}
+                      </div>
+                      <div className="text-slate-200 font-semibold mt-0.5">
+                        {pruneResult.breakdown.containers}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17]/80 border border-emerald-500/20 rounded-md px-2.5 py-1.5">
+                      <div className="text-slate-400 font-sans text-[10px]">
+                        ایمیج‌ها
+                        {pruneResult.breakdown.imagesDeleted > 0
+                          ? ` (${pruneResult.breakdown.imagesDeleted})`
+                          : ''}
+                      </div>
+                      <div className="text-slate-200 font-semibold mt-0.5">
+                        {pruneResult.breakdown.images}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17]/80 border border-emerald-500/20 rounded-md px-2.5 py-1.5">
+                      <div className="text-slate-400 font-sans text-[10px]">
+                        کش بیلد
+                        {pruneResult.breakdown.buildCacheDeleted > 0
+                          ? ` (${pruneResult.breakdown.buildCacheDeleted})`
+                          : ''}
+                      </div>
+                      <div className="text-slate-200 font-semibold mt-0.5">
+                        {pruneResult.breakdown.buildCache}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17]/80 border border-emerald-500/20 rounded-md px-2.5 py-1.5">
+                      <div className="text-slate-400 font-sans text-[10px]">
+                        فضاهای کاری یتیم
+                        {pruneResult.breakdown.workspacesDeleted > 0
+                          ? ` (${pruneResult.breakdown.workspacesDeleted})`
+                          : ''}
+                      </div>
+                      <div className="text-slate-200 font-semibold mt-0.5">
+                        {pruneResult.breakdown.workspaces}
+                      </div>
+                    </div>
+                  </>
+                )}
+                <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-md px-2.5 py-1.5">
+                  <div className="text-emerald-200/80 font-sans text-[10px]">مجموع آزادشده</div>
+                  <div className="text-emerald-300 font-bold mt-0.5">
+                    {pruneResult.breakdown.totalReclaimed}
+                  </div>
+                </div>
+              </div>
+              {pruneResult.breakdown.hostDiskBefore && pruneResult.breakdown.hostDiskAfter && (
+                <div className="text-[11px] text-slate-300 flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                  <span className="font-sans text-slate-400">فضای آزاد دیسک سرور:</span>
+                  <span>{pruneResult.breakdown.hostDiskBefore.freeGb} GB</span>
+                  <span className="text-slate-500">←</span>
+                  <span className="text-emerald-300 font-semibold">
+                    {pruneResult.breakdown.hostDiskAfter.freeGb} GB
+                  </span>
+                  <span className="text-slate-500">
+                    (از {pruneResult.breakdown.hostDiskAfter.totalGb} GB)
+                  </span>
+                </div>
+              )}
+              {pruneResult.warnings && pruneResult.warnings.length > 0 && (
+                <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5 space-y-0.5">
+                  {pruneResult.warnings.map((w, i) => (
+                    <div key={i}>• {w}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -255,7 +783,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
 
           <button
             type="button"
-            onClick={loadContainers}
+            onClick={() => void loadContainers(true)}
             className="px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0B0F17] border border-[#1F2937] hover:border-slate-600 rounded-lg flex items-center gap-2 cursor-pointer whitespace-nowrap self-start"
           >
             <RefreshCw className="w-3.5 h-3.5" />

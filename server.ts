@@ -28,6 +28,7 @@ import {
   cleanupProjectWorkspace,
   deployLogBus,
   getProjectWorkspaceEnvPath,
+  resolveProjectWorkspacePath,
   startBackgroundSchedulers,
   syncWorkspaceEnvFile,
   triggerDeployment,
@@ -53,6 +54,7 @@ import {
   db,
   getResourcePrivateNetworks,
   getSetting,
+  getWorkspacesDir,
   setSetting,
   syncPrimaryNetworkAttachment,
   type CaddySnapshotRow,
@@ -71,15 +73,18 @@ import {
   getContainerLogs,
   getContainerStats,
   getDockerDiskUsage,
+  getHostDiskSnapshot,
   getSystemHostMetrics,
   inspectDockerNetwork,
   isDockerAvailable,
   isGitAvailable,
   listDockerContainers,
+  listOrphanWorkspaceDirs,
   performContainerAction,
   probeTargetInNetwork,
   pruneDockerUnused,
   removeDockerNetwork,
+  teardownProjectDockerStack,
 } from './server/docker.ts';
 import {
   fetchGitHubRepoEnvEntries,
@@ -2432,17 +2437,35 @@ app.delete('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, r
     return;
   }
 
-  // Stop & remove running container and clean up confined workspace on VPS
+  const removeVolumes =
+    req.query.removeVolumes === '1' ||
+    req.query.removeVolumes === 'true' ||
+    req.body?.removeVolumes === true;
+
+  // Tear down full Compose stack (sub-containers, orphan project network, and optionally volumes) BEFORE deleting workspace
+  let cleanup = null;
   const dockerUp = await isDockerAvailable();
   if (dockerUp) {
-    await performContainerAction(`sokkan-${existing.slug}`, 'remove').catch(() => {});
+    const workspaceDir = resolveProjectWorkspacePath(existing.slug);
+    cleanup = await teardownProjectDockerStack({
+      slug: existing.slug,
+      workspaceDir,
+      composeFileCandidates: [
+        existing.actions_compose_file,
+        'docker-compose.ghcr.yml',
+        existing.build_file_path,
+        'docker-compose.yml',
+        'compose.yml',
+      ],
+      removeVolumes,
+    }).catch(() => null);
   }
   cleanupProjectWorkspace(existing.slug);
 
   db.prepare("DELETE FROM network_attachments WHERE resource_type = 'project' AND resource_id = ?").run(id);
   db.prepare('DELETE FROM projects WHERE id = ?').run(id);
   await syncProjectsToCaddyfile(`حذف مسیر پروژه ${existing.slug}`).catch(() => {});
-  res.json({ ok: true });
+  res.json({ ok: true, removeVolumes, cleanup });
 });
 
 app.post('/api/projects/:id/rotate-webhook', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2712,24 +2735,107 @@ app.get('/api/containers/:id/stats', requireAuth, async (req: AuthenticatedReque
 
 app.get('/api/docker/disk-usage', requireAuth, requireAdmin, async (_req, res) => {
   const dockerUp = await isDockerAvailable();
+  const hostDisk = await getHostDiskSnapshot('/');
+  const activeSlugs = (
+    db.prepare('SELECT slug FROM projects').all() as Array<{ slug: string }>
+  ).map((r) => r.slug);
+  const orphanWorkspacesCount = listOrphanWorkspaceDirs(getWorkspacesDir(), activeSlugs).length;
+
   if (!dockerUp) {
-    res.json({ dockerAvailable: false, categories: [] });
+    res.json({ dockerAvailable: false, categories: [], hostDisk, orphanWorkspacesCount });
     return;
   }
   const categories = await getDockerDiskUsage();
-  res.json({ dockerAvailable: true, categories });
+  res.json({ dockerAvailable: true, categories, hostDisk, orphanWorkspacesCount });
 });
 
-app.post('/api/docker/prune', requireAuth, requireAdmin, async (_req, res) => {
+app.post('/api/docker/prune', requireAuth, requireAdmin, async (req, res) => {
   const dockerUp = await isDockerAvailable();
   if (!dockerUp) {
     res.status(400).json({ error: 'سوکت داکر در این محیط متصل نیست.' });
     return;
   }
+
+  req.setTimeout(0);
+  res.setTimeout(0);
+
+  const mode = req.body?.mode === 'volumes' ? 'volumes' : 'standard';
+  const wantsStream = req.query.stream === '1' || req.query.stream === 'true';
+  const workspacesDir = getWorkspacesDir();
+  const activeProjectSlugs = (
+    db.prepare('SELECT slug FROM projects').all() as Array<{ slug: string }>
+  ).map((r) => r.slug);
+
+  if (wantsStream) {
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    // Keep-alive pings prevent reverse proxies (Caddy/Nginx/Cloudflare) from timing out long Docker prunes
+    const heartbeat = setInterval(() => {
+      writeEvent({ type: 'ping', ts: Date.now() });
+    }, 4000);
+
+    try {
+      const result = await pruneDockerUnused({
+        mode,
+        workspacesDir,
+        activeProjectSlugs,
+        onStep: (step, label) => writeEvent({ type: 'step', step, label }),
+      });
+      writeEvent({ type: 'step', step: 'refresh', label: 'بروزرسانی آمار فضای دیسک و کانتینرها...' });
+      const [categories, hostDisk] = await Promise.all([
+        getDockerDiskUsage(),
+        getHostDiskSnapshot('/'),
+      ]);
+      const remainingOrphans = listOrphanWorkspaceDirs(workspacesDir, activeProjectSlugs).length;
+      writeEvent({
+        type: 'done',
+        result: {
+          ok: true,
+          mode,
+          ...result,
+          categories,
+          hostDisk,
+          orphanWorkspacesCount: remainingOrphans,
+        },
+      });
+      res.end();
+    } catch (err) {
+      writeEvent({
+        type: 'error',
+        error: err instanceof Error ? err.message : 'خطا در پاک‌سازی فضای داکر',
+      });
+      res.end();
+    } finally {
+      clearInterval(heartbeat);
+    }
+    return;
+  }
+
   try {
-    const result = await pruneDockerUnused();
-    const categories = await getDockerDiskUsage();
-    res.json({ ok: true, ...result, categories });
+    const result = await pruneDockerUnused({ mode, workspacesDir, activeProjectSlugs });
+    const [categories, hostDisk] = await Promise.all([
+      getDockerDiskUsage(),
+      getHostDiskSnapshot('/'),
+    ]);
+    const remainingOrphans = listOrphanWorkspaceDirs(workspacesDir, activeProjectSlugs).length;
+    res.json({
+      ok: true,
+      mode,
+      ...result,
+      categories,
+      hostDisk,
+      orphanWorkspacesCount: remainingOrphans,
+    });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'خطا در پاک‌سازی فضای داکر',
