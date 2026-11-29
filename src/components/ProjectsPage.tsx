@@ -3,11 +3,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
-  Download,
-  Eye,
-  EyeOff,
   FileText,
-  FolderGit2,
   GitBranch,
   Globe,
   Loader2,
@@ -15,15 +11,13 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Server,
   Settings,
   Terminal,
   Trash2,
-  Upload,
   X,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiFetch, streamDeploymentLogs } from '../api';
 import {
   PIPELINE_STEPS,
@@ -40,6 +34,13 @@ import {
   serializeEnvRows,
   type EnvEntryRow,
 } from '../lib/envFile';
+import {
+  EnvEditorPanel,
+  mergeEditableEnvRows,
+  toEditableEnvRows,
+  type EditableEnvRow,
+  type EnvImportMode,
+} from './EnvEditorPanel';
 import { GitHubAppPanel, GitHubRepoPicker } from './GitHubAppPanel';
 import type {
   Deployment,
@@ -182,35 +183,6 @@ function toContainerSlug(value: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-}
-
-interface EditableEnvRow extends EnvEntryRow {
-  id: string;
-}
-
-function makeEnvRowId(): string {
-  return `env_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function mergeEnvRows(existing: EditableEnvRow[], incoming: EnvEntryRow[]): EditableEnvRow[] {
-  const result = existing.map((r) => ({ ...r }));
-  const indexByKey = new Map<string, number>();
-  result.forEach((row, idx) => {
-    const k = row.key.trim();
-    if (k) indexByKey.set(k, idx);
-  });
-  for (const item of incoming) {
-    const k = item.key.trim();
-    if (!k) continue;
-    const foundIdx = indexByKey.get(k);
-    if (foundIdx !== undefined) {
-      result[foundIdx] = { ...result[foundIdx], value: item.value };
-    } else {
-      indexByKey.set(k, result.length);
-      result.push({ id: makeEnvRowId(), key: k, value: item.value });
-    }
-  }
-  return result;
 }
 
 interface DeploymentDrawerProps {
@@ -543,12 +515,12 @@ export function ProjectsPage({
   const [caddyEnabled, setCaddyEnabled] = useState(true);
   const [autoDeployWebhook, setAutoDeployWebhook] = useState(true);
   const [pollingIntervalSec, setPollingIntervalSec] = useState(300);
-  const [envRows, setEnvRows] = useState<Array<{ key: string; value: string }>>([]);
+  const [addEnvRows, setAddEnvRows] = useState<EditableEnvRow[]>([]);
+  const [addEnvRawText, setAddEnvRawText] = useState('');
+  const [addEnvMode, setAddEnvMode] = useState<'list' | 'raw'>('list');
+  const [addEnvShowAll, setAddEnvShowAll] = useState(true);
   const [addEnvNotice, setAddEnvNotice] = useState('');
   const [creating, setCreating] = useState(false);
-  const addEnvFileInputRef = useRef<HTMLInputElement | null>(null);
-  const editEnvFileInputRef = useRef<HTMLInputElement | null>(null);
-  const editEnvSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Created webhook secret banner
   const [createdWebhookInfo, setCreatedWebhookInfo] = useState<{
@@ -558,6 +530,19 @@ export function ProjectsPage({
     usedGithubApp?: boolean;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Dedicated Project .env Quick Modal state
+  const [envModalProject, setEnvModalProject] = useState<Project | null>(null);
+  const [envModalRows, setEnvModalRows] = useState<EditableEnvRow[]>([]);
+  const [envModalRawText, setEnvModalRawText] = useState('');
+  const [envModalMode, setEnvModalMode] = useState<'list' | 'raw'>('list');
+  const [envModalShowAll, setEnvModalShowAll] = useState(true);
+  const [envModalLoading, setEnvModalLoading] = useState(false);
+  const [envModalSaving, setEnvModalSaving] = useState(false);
+  const [envModalWorkspaceExists, setEnvModalWorkspaceExists] = useState(false);
+  const [envModalImporting, setEnvModalImporting] = useState<'workspace' | 'repo' | null>(null);
+  const [envModalError, setEnvModalError] = useState('');
+  const [envModalNotice, setEnvModalNotice] = useState('');
 
   // Edit project modal state
   const [editDomain, setEditDomain] = useState('');
@@ -576,21 +561,16 @@ export function ProjectsPage({
   const [editEnvRows, setEditEnvRows] = useState<EditableEnvRow[]>([]);
   const [editEnvMode, setEditEnvMode] = useState<'list' | 'raw'>('list');
   const [editEnvRawText, setEditEnvRawText] = useState('');
-  const [editEnvShowAll, setEditEnvShowAll] = useState(false);
-  const [editEnvRevealedIds, setEditEnvRevealedIds] = useState<Record<string, boolean>>({});
+  const [editEnvShowAll, setEditEnvShowAll] = useState(true);
   const [editEnvWorkspaceExists, setEditEnvWorkspaceExists] = useState(false);
-  const [editEnvImporting, setEditEnvImporting] = useState<'file' | 'workspace' | 'repo' | null>(null);
+  const [editEnvImporting, setEditEnvImporting] = useState<'workspace' | 'repo' | null>(null);
   const [editEnvNotice, setEditEnvNotice] = useState('');
-  const [showBulkEnvAdd, setShowBulkEnvAdd] = useState(false);
-  const [bulkEnvAddText, setBulkEnvAddText] = useState('');
   const [editRotatedSecret, setEditRotatedSecret] = useState('');
   const [editError, setEditError] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const [envPreviewLoading, setEnvPreviewLoading] = useState(false);
   const [envPreviewLoaded, setEnvPreviewLoaded] = useState(false);
   const [envPreviewError, setEnvPreviewError] = useState('');
-  const [envCopied, setEnvCopied] = useState(false);
-  const [envDownloading, setEnvDownloading] = useState(false);
 
   const loadGitHubAppRepos = useCallback(async () => {
     setLoadingGhRepos(true);
@@ -678,12 +658,16 @@ export function ProjectsPage({
         setContainerPort(res.detectedPorts[0]);
       }
       if (res.envEntries && res.envEntries.length > 0) {
-        setEnvRows(res.envEntries.map((item) => ({ key: item.key, value: item.value })));
+        const loaded = toEditableEnvRows(res.envEntries);
+        setAddEnvRows(loaded);
+        setAddEnvRawText(serializeEnvRows(loaded));
         setAddEnvNotice(
           `${res.envEntries.length} متغیر از فایل ${res.envFileName || '.env'} مخزن خوانده شد.`,
         );
       } else if (res.envExampleKeys.length > 0) {
-        setEnvRows(res.envExampleKeys.map((k) => ({ key: k, value: '' })));
+        const loaded = toEditableEnvRows(res.envExampleKeys.map((k) => ({ key: k, value: '' })));
+        setAddEnvRows(loaded);
+        setAddEnvRawText(serializeEnvRows(loaded));
       }
     } catch (err) {
       setInspectError(err instanceof Error ? err.message : 'خطا در بررسی مخزن گیتهاب');
@@ -738,30 +722,46 @@ export function ProjectsPage({
     setCaddyEnabled(true);
     setAutoDeployWebhook(true);
     setPollingIntervalSec(300);
-    setEnvRows([]);
+    setAddEnvRows([]);
+    setAddEnvRawText('');
+    setAddEnvMode('list');
+    setAddEnvShowAll(true);
     setAddEnvNotice('');
   };
 
-  const handleAddEnvFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const parsed = parseEnvText(text);
-      if (parsed.length === 0) {
-        setAddEnvNotice(`هیچ متغیر معتبری در فایل ${file.name} پیدا نشد.`);
-        return;
-      }
-      setEnvRows((prev) => {
-        const map = new Map(prev.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.value]));
-        for (const item of parsed) map.set(item.key, item.value);
-        return Array.from(map.entries()).map(([key, value]) => ({ key, value }));
-      });
-      setAddEnvNotice(`${parsed.length} متغیر از فایل ${file.name} خوانده شد.`);
-    } catch {
-      setAddEnvNotice('خطا در خواندن فایل .env انتخاب‌شده.');
+  const handleSwitchAddEnvMode = (nextMode: 'list' | 'raw') => {
+    if (nextMode === addEnvMode) return;
+    if (nextMode === 'raw') {
+      setAddEnvRawText(serializeEnvRows(addEnvRows));
+    } else {
+      setAddEnvRows(toEditableEnvRows(parseEnvText(addEnvRawText)));
     }
+    setAddEnvMode(nextMode);
+  };
+
+  const handleImportAddEnvEntries = (
+    incoming: EnvEntryRow[],
+    mode: EnvImportMode,
+    sourceLabel: string,
+  ) => {
+    if (incoming.length === 0) {
+      setAddEnvNotice(`هیچ متغیر معتبری در ${sourceLabel} پیدا نشد.`);
+      return;
+    }
+    const nextRows =
+      mode === 'replace'
+        ? toEditableEnvRows(incoming)
+        : mergeEditableEnvRows(
+            addEnvMode === 'raw' ? toEditableEnvRows(parseEnvText(addEnvRawText)) : addEnvRows,
+            incoming,
+          );
+    setAddEnvRows(nextRows);
+    setAddEnvRawText(serializeEnvRows(nextRows));
+    setAddEnvNotice(
+      mode === 'replace'
+        ? `کل متغیرها با ${incoming.length} متغیر از ${sourceLabel} جایگزین شد.`
+        : `${incoming.length} متغیر از ${sourceLabel} با لیست فعلی ادغام شد.`,
+    );
   };
 
   const handleCreateProject = async (e: FormEvent) => {
@@ -769,7 +769,8 @@ export function ProjectsPage({
     setCreating(true);
     setInspectError('');
     try {
-      const envVars = rowsToEnvRecord(envRows);
+      const effectiveRows = addEnvMode === 'raw' ? parseEnvText(addEnvRawText) : addEnvRows;
+      const envVars = rowsToEnvRecord(effectiveRows);
 
       const usedGithubApp = Boolean(selectedInstallationId > 0 && !githubToken.trim());
       const res = await apiFetch<{
@@ -869,16 +870,123 @@ export function ProjectsPage({
     }>(`/api/projects/${encodeURIComponent(projectId)}/env${query}`);
   };
 
+  const openProjectEnvModal = async (p: Project) => {
+    setEnvModalProject(p);
+    setEnvModalRows([]);
+    setEnvModalRawText('');
+    setEnvModalMode('list');
+    setEnvModalShowAll(true);
+    setEnvModalWorkspaceExists(false);
+    setEnvModalImporting(null);
+    setEnvModalError('');
+    setEnvModalNotice('');
+    setEnvModalLoading(true);
+    try {
+      const res = await fetchProjectEnv(p.id, 'saved');
+      const loadedRows = toEditableEnvRows(res.entries ?? []);
+      setEnvModalRows(loadedRows);
+      setEnvModalRawText(res.rawEnvText ?? serializeEnvRows(loadedRows));
+      setEnvModalWorkspaceExists(Boolean(res.workspaceEnvExists));
+    } catch (err) {
+      setEnvModalError(err instanceof Error ? err.message : 'خطا در خواندن متغیرهای محیطی پروژه');
+    } finally {
+      setEnvModalLoading(false);
+    }
+  };
+
+  const handleSwitchEnvModalMode = (nextMode: 'list' | 'raw') => {
+    if (nextMode === envModalMode) return;
+    if (nextMode === 'raw') {
+      setEnvModalRawText(serializeEnvRows(envModalRows));
+    } else {
+      setEnvModalRows(toEditableEnvRows(parseEnvText(envModalRawText)));
+    }
+    setEnvModalMode(nextMode);
+  };
+
+  const handleImportEnvModalEntries = (
+    incoming: EnvEntryRow[],
+    mode: EnvImportMode,
+    sourceLabel: string,
+  ) => {
+    setEnvModalError('');
+    if (incoming.length === 0) {
+      setEnvModalNotice(`هیچ متغیر معتبری در ${sourceLabel} پیدا نشد.`);
+      return;
+    }
+    const nextRows =
+      mode === 'replace'
+        ? toEditableEnvRows(incoming)
+        : mergeEditableEnvRows(
+            envModalMode === 'raw' ? toEditableEnvRows(parseEnvText(envModalRawText)) : envModalRows,
+            incoming,
+          );
+    setEnvModalRows(nextRows);
+    setEnvModalRawText(serializeEnvRows(nextRows));
+    setEnvModalNotice(
+      mode === 'replace'
+        ? `کل متغیرها با ${incoming.length} متغیر از ${sourceLabel} جایگزین شد. برای ثبت نهایی دکمه ذخیره را بزنید.`
+        : `${incoming.length} متغیر از ${sourceLabel} ادغام شد. برای ثبت نهایی دکمه ذخیره را بزنید.`,
+    );
+  };
+
+  const handleImportEnvModalFromSource = async (
+    source: 'workspace' | 'repo',
+    mode: EnvImportMode,
+  ) => {
+    if (!envModalProject) return;
+    setEnvModalImporting(source);
+    setEnvModalError('');
+    setEnvModalNotice('');
+    try {
+      const res = await fetchProjectEnv(envModalProject.id, source);
+      const label =
+        source === 'workspace'
+          ? 'فایل .env سرور'
+          : `فایل ${res.fileName || '.env'} مخزن گیتهاب`;
+      handleImportEnvModalEntries(res.entries ?? [], mode, label);
+    } catch (err) {
+      setEnvModalError(err instanceof Error ? err.message : 'خواندن فایل .env ناموفق بود');
+    } finally {
+      setEnvModalImporting(null);
+    }
+  };
+
+  const handleSaveProjectEnvModal = async (redeploy: boolean) => {
+    if (!envModalProject) return;
+    setEnvModalSaving(true);
+    setEnvModalError('');
+    try {
+      const effectiveRows =
+        envModalMode === 'raw' ? parseEnvText(envModalRawText) : envModalRows;
+      const envVars = rowsToEnvRecord(effectiveRows);
+      const res = await apiFetch<{
+        project: Project;
+        count: number;
+        redeployed: boolean;
+        deployment?: Deployment;
+      }>(`/api/projects/${encodeURIComponent(envModalProject.id)}/env`, {
+        method: 'PATCH',
+        body: JSON.stringify({ envVars, replaceEnvVars: true, redeploy }),
+      });
+      setEnvModalProject(null);
+      onRefresh();
+      if (redeploy && res.deployment?.id) {
+        onInspectDeployment(res.deployment.id);
+      }
+    } catch (err) {
+      setEnvModalError(err instanceof Error ? err.message : 'ذخیره متغیرهای پروژه ناموفق بود');
+    } finally {
+      setEnvModalSaving(false);
+    }
+  };
+
   const loadEditEnvVars = async (projectId: string) => {
     setEnvPreviewLoading(true);
     setEnvPreviewError('');
     try {
       const res = await fetchProjectEnv(projectId, 'saved');
-      const loadedRows: EditableEnvRow[] = (res.entries ?? []).map((item) => ({
-        id: makeEnvRowId(),
-        key: item.key,
-        value: item.value,
-      }));
+      const loadedRows = toEditableEnvRows(res.entries ?? []);
       setEditEnvRows(loadedRows);
       setEditEnvRawText(res.rawEnvText ?? serializeEnvRows(loadedRows));
       setEditEnvWorkspaceExists(Boolean(res.workspaceEnvExists));
@@ -890,7 +998,7 @@ export function ProjectsPage({
     }
   };
 
-  const openEditModal = (p: Project, opts?: { openEnvPreview?: boolean }) => {
+  const openEditModal = (p: Project) => {
     setEditingProject(p);
     setEditDomain(p.domain);
     setEditPort(p.containerPort);
@@ -908,8 +1016,7 @@ export function ProjectsPage({
     setEditEnvRows([]);
     setEditEnvRawText('');
     setEditEnvMode('list');
-    setEditEnvShowAll(Boolean(opts?.openEnvPreview));
-    setEditEnvRevealedIds({});
+    setEditEnvShowAll(true);
     setEditEnvWorkspaceExists(false);
     setEditEnvImporting(null);
     setEditEnvNotice('');
@@ -917,13 +1024,7 @@ export function ProjectsPage({
     setEditError('');
     setEnvPreviewLoaded(false);
     setEnvPreviewError('');
-    setEnvCopied(false);
     void loadEditEnvVars(p.id);
-    if (opts?.openEnvPreview) {
-      setTimeout(() => {
-        editEnvSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 120);
-    }
   };
 
   const handleSwitchEditEnvMode = (nextMode: 'list' | 'raw') => {
@@ -931,46 +1032,42 @@ export function ProjectsPage({
     if (nextMode === 'raw') {
       setEditEnvRawText(serializeEnvRows(editEnvRows));
     } else {
-      const parsed = parseEnvText(editEnvRawText);
-      setEditEnvRows(parsed.map((item) => ({ id: makeEnvRowId(), key: item.key, value: item.value })));
+      setEditEnvRows(toEditableEnvRows(parseEnvText(editEnvRawText)));
     }
     setEditEnvMode(nextMode);
   };
 
-  const applyImportedEnvEntries = (incoming: EnvEntryRow[], sourceLabel: string) => {
+  const applyImportedEditEnvEntries = (
+    incoming: EnvEntryRow[],
+    mode: EnvImportMode,
+    sourceLabel: string,
+  ) => {
+    setEnvPreviewError('');
     if (incoming.length === 0) {
       setEditEnvNotice(`هیچ متغیر معتبری در ${sourceLabel} پیدا نشد.`);
       return;
     }
-    const baseRows =
-      editEnvMode === 'raw'
-        ? parseEnvText(editEnvRawText).map((r) => ({ id: makeEnvRowId(), key: r.key, value: r.value }))
-        : editEnvRows;
-    const merged = mergeEnvRows(baseRows, incoming);
-    setEditEnvRows(merged);
-    setEditEnvRawText(serializeEnvRows(merged));
+    const nextRows =
+      mode === 'replace'
+        ? toEditableEnvRows(incoming)
+        : mergeEditableEnvRows(
+            editEnvMode === 'raw' ? toEditableEnvRows(parseEnvText(editEnvRawText)) : editEnvRows,
+            incoming,
+          );
+    setEditEnvRows(nextRows);
+    setEditEnvRawText(serializeEnvRows(nextRows));
     setEnvPreviewLoaded(true);
-    setEditEnvNotice(`${incoming.length} متغیر از ${sourceLabel} خوانده و در لیست اعمال شد (برای ثبت نهایی «ذخیره» را بزنید).`);
+    setEditEnvNotice(
+      mode === 'replace'
+        ? `کل متغیرها با ${incoming.length} متغیر از ${sourceLabel} جایگزین شد (برای ثبت نهایی «ذخیره» را بزنید).`
+        : `${incoming.length} متغیر از ${sourceLabel} ادغام شد (برای ثبت نهایی «ذخیره» را بزنید).`,
+    );
   };
 
-  const handleEditEnvFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setEditEnvImporting('file');
-    setEnvPreviewError('');
-    try {
-      const text = await file.text();
-      const parsed = parseEnvText(text);
-      applyImportedEnvEntries(parsed, `فایل ${file.name}`);
-    } catch {
-      setEnvPreviewError('خطا در خواندن فایل .env انتخاب‌شده.');
-    } finally {
-      setEditEnvImporting(null);
-    }
-  };
-
-  const handleImportEditEnvFromSource = async (source: 'workspace' | 'repo') => {
+  const handleImportEditEnvFromSource = async (
+    source: 'workspace' | 'repo',
+    mode: EnvImportMode,
+  ) => {
     if (!editingProject) return;
     setEditEnvImporting(source);
     setEnvPreviewError('');
@@ -981,49 +1078,11 @@ export function ProjectsPage({
         source === 'workspace'
           ? 'فایل .env فضای کاری سرور'
           : `فایل ${res.fileName || '.env'} مخزن گیتهاب`;
-      applyImportedEnvEntries(res.entries ?? [], label);
+      applyImportedEditEnvEntries(res.entries ?? [], mode, label);
     } catch (err) {
       setEnvPreviewError(err instanceof Error ? err.message : 'خواندن فایل .env ناموفق بود');
     } finally {
       setEditEnvImporting(null);
-    }
-  };
-
-  const getCurrentEditEnvText = () =>
-    editEnvMode === 'raw' ? editEnvRawText : serializeEnvRows(editEnvRows);
-
-  const handleDownloadProjectEnv = async (project: Project) => {
-    setEnvDownloading(true);
-    setEnvPreviewError('');
-    try {
-      const raw =
-        editingProject?.id === project.id && envPreviewLoaded
-          ? getCurrentEditEnvText()
-          : (await fetchProjectEnv(project.id, 'saved')).rawEnvText;
-      const content = raw ? `${raw}\n` : '';
-      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${project.slug || 'project'}.env`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      setEnvPreviewError(err instanceof Error ? err.message : 'دانلود فایل .env ناموفق بود');
-    } finally {
-      setEnvDownloading(false);
-    }
-  };
-
-  const handleCopyEnvText = async () => {
-    try {
-      await navigator.clipboard.writeText(getCurrentEditEnvText());
-      setEnvCopied(true);
-      setTimeout(() => setEnvCopied(false), 1800);
-    } catch {
-      setEnvPreviewError('کپی در کلیپ‌بورد توسط مرورگر مسدود شد.');
     }
   };
 
@@ -1352,9 +1411,9 @@ export function ProjectsPage({
                           <span>·</span>
                           <button
                             type="button"
-                            onClick={() => openEditModal(p, { openEnvPreview: true })}
-                            title="مشاهده یا خروجی گرفتن فایل .env"
-                            className="tabular-nums text-slate-300 hover:text-sky-300 underline-offset-4 hover:underline cursor-pointer"
+                            onClick={() => void openProjectEnvModal(p)}
+                            title="مشاهده، ویرایش یا جایگزینی فایل .env"
+                            className="tabular-nums text-sky-300 hover:text-sky-200 underline-offset-4 hover:underline cursor-pointer"
                           >
                             {p.envKeys.length} متغیر Env
                           </button>
@@ -1389,6 +1448,16 @@ export function ProjectsPage({
                     >
                       <Play className="w-3.5 h-3.5" />
                       {deployingId === p.id ? 'در حال شروع...' : 'دیپلوی دستی'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void openProjectEnvModal(p)}
+                      title="مشاهده، ویرایش، خروجی گرفتن و آپلود فایل .env"
+                      className="px-3 py-2 text-xs font-medium text-emerald-300 bg-[#0B0F17] border border-[#1F2937] hover:border-emerald-500/50 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      .env ({p.envKeys.length})
                     </button>
 
                     {latestDep && (
@@ -1822,112 +1891,26 @@ export function ProjectsPage({
               </div>
 
               {/* Step 4: Env Vars */}
-              <div className="pt-2 border-t border-[#1F2937] space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-slate-300 font-medium">متغیرهای محیطی (.env)</span>
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <input
-                      ref={addEnvFileInputRef}
-                      type="file"
-                      accept=".env,.env.*,text/plain,*"
-                      onChange={handleAddEnvFileUpload}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => addEnvFileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-lg cursor-pointer"
-                    >
-                      <Upload className="w-3 h-3" />
-                      خواندن فایل .env
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowBulkEnvAdd((v) => !v)}
-                      className="text-slate-400 hover:text-slate-200 cursor-pointer"
-                    >
-                      {showBulkEnvAdd ? 'بستن ورود یکجا' : 'چسباندن یکجای .env'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEnvRows((prev) => [...prev, { key: '', value: '' }])}
-                      className="text-sky-400 hover:text-sky-300 cursor-pointer"
-                    >
-                      + افزودن متغیر
-                    </button>
-                  </div>
-                </div>
-                {addEnvNotice && (
-                  <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-3 py-1.5">
-                    {addEnvNotice}
-                  </div>
-                )}
-                {showBulkEnvAdd && (
-                  <div className="space-y-2">
-                    <textarea
-                      rows={4}
-                      value={bulkEnvAddText}
-                      onChange={(e) => setBulkEnvAddText(e.target.value)}
-                      placeholder={'DATABASE_URL=postgresql://...\nREDIS_URL=redis://...'}
-                      dir="ltr"
-                      className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg p-3 text-slate-100 font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const parsed = parseEnvText(bulkEnvAddText);
-                        if (parsed.length > 0) {
-                          setEnvRows((prev) => {
-                            const map = new Map(prev.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.value]));
-                            for (const p of parsed) map.set(p.key, p.value);
-                            return Array.from(map.entries()).map(([key, value]) => ({ key, value }));
-                          });
-                          setAddEnvNotice(`${parsed.length} متغیر از متن واردشده اضافه شد.`);
-                          setBulkEnvAddText('');
-                          setShowBulkEnvAdd(false);
-                        }
-                      }}
-                      className="px-3 py-1.5 bg-[#1F2937] hover:bg-slate-700 text-slate-100 rounded-lg cursor-pointer"
-                    >
-                      تبدیل به ردیف‌های .env
-                    </button>
-                  </div>
-                )}
-                {envRows.map((row, idx) => (
-                  <div key={idx} className="flex gap-2">
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={row.key}
-                      onChange={(e) =>
-                        setEnvRows((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)),
-                        )
-                      }
-                      placeholder="KEY"
-                      className="w-1/3 bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-1.5 text-slate-100 font-mono"
-                    />
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={row.value}
-                      onChange={(e) =>
-                        setEnvRows((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)),
-                        )
-                      }
-                      placeholder="value"
-                      className="flex-1 bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-1.5 text-slate-100 font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setEnvRows((prev) => prev.filter((_, i) => i !== idx))}
-                      className="px-2 text-slate-400 hover:text-red-400 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+              <div className="pt-3 border-t border-[#1F2937]">
+                <EnvEditorPanel
+                  title="متغیرهای محیطی پروژه (.env)"
+                  fileSlug={slug || 'project'}
+                  rows={addEnvRows}
+                  rawText={addEnvRawText}
+                  mode={addEnvMode}
+                  showAll={addEnvShowAll}
+                  notice={addEnvNotice}
+                  onRowsChange={setAddEnvRows}
+                  onRawTextChange={setAddEnvRawText}
+                  onModeChange={handleSwitchAddEnvMode}
+                  onShowAllChange={setAddEnvShowAll}
+                  onImportEntries={handleImportAddEnvEntries}
+                  onClearAll={() => {
+                    setAddEnvRows([]);
+                    setAddEnvRawText('');
+                    setAddEnvNotice('تمام متغیرهای فرم پاک شدند.');
+                  }}
+                />
               </div>
 
               <div className="pt-4 border-t border-[#1F2937] flex justify-end gap-3">
@@ -2225,260 +2208,40 @@ export function ProjectsPage({
                 </label>
               </div>
 
-              <div ref={editEnvSectionRef} className="pt-3 border-t border-[#1F2937] space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-slate-200 font-medium">مدیریت متغیرهای محیطی (.env)</span>
-                    {envPreviewLoaded && (
-                      <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                        ({editEnvMode === 'raw' ? parseEnvText(editEnvRawText).length : editEnvRows.filter((r) => r.key.trim()).length} متغیر)
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1 p-0.5 bg-[#0B0F17] border border-[#1F2937] rounded-lg">
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchEditEnvMode('list')}
-                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
-                        editEnvMode === 'list'
-                          ? 'bg-[#1F2937] text-slate-100'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      جدول متغیرها
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchEditEnvMode('raw')}
-                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
-                        editEnvMode === 'raw'
-                          ? 'bg-[#1F2937] text-slate-100'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      متن .env
-                    </button>
-                  </div>
-                </div>
-
-                {/* Env Actions Bar */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <input
-                    ref={editEnvFileInputRef}
-                    type="file"
-                    accept=".env,.env.*,text/plain,*"
-                    onChange={handleEditEnvFileUpload}
-                    className="hidden"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => editEnvFileInputRef.current?.click()}
-                    disabled={editEnvImporting !== null}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    {editEnvImporting === 'file' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="w-3.5 h-3.5" />
-                    )}
-                    خواندن فایل .env
-                  </button>
-                  {editEnvWorkspaceExists && (
-                    <button
-                      type="button"
-                      onClick={() => void handleImportEditEnvFromSource('workspace')}
-                      disabled={editEnvImporting !== null}
-                      title="خواندن فایل .env موجود در پوشه پروژه روی سرور"
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      {editEnvImporting === 'workspace' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Server className="w-3.5 h-3.5" />
-                      )}
-                      خواندن .env از سرور
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void handleImportEditEnvFromSource('repo')}
-                    disabled={editEnvImporting !== null}
-                    title="خواندن .env یا .env.example از مخزن گیتهاب"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    {editEnvImporting === 'repo' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <FolderGit2 className="w-3.5 h-3.5" />
-                    )}
-                    خواندن از مخزن
-                  </button>
-                  {editEnvMode === 'list' && (
-                    <button
-                      type="button"
-                      onClick={() => setEditEnvShowAll((v) => !v)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-slate-300 bg-[#0B0F17] hover:bg-[#1F2937] border border-[#1F2937] rounded-lg cursor-pointer"
-                    >
-                      {editEnvShowAll ? (
-                        <>
-                          <EyeOff className="w-3.5 h-3.5" /> مخفی کردن مقادیر
-                        </>
-                      ) : (
-                        <>
-                          <Eye className="w-3.5 h-3.5" /> نمایش همه مقادیر
-                        </>
-                      )}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyEnvText()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-slate-300 bg-[#0B0F17] hover:bg-[#1F2937] border border-[#1F2937] rounded-lg cursor-pointer"
-                  >
-                    {envCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                    {envCopied ? 'کپی شد' : 'کپی .env'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDownloadProjectEnv(editingProject)}
-                    disabled={envDownloading}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-slate-300 bg-[#0B0F17] hover:bg-[#1F2937] border border-[#1F2937] rounded-lg cursor-pointer disabled:opacity-50"
-                  >
-                    {envDownloading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                    دانلود
-                  </button>
-                </div>
-
-                {envPreviewError && (
-                  <div className="text-[11px] text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
-                    {envPreviewError}
-                  </div>
-                )}
-                {editEnvNotice && (
-                  <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-3 py-2">
-                    {editEnvNotice}
-                  </div>
-                )}
-
-                {envPreviewLoading ? (
-                  <div className="flex items-center gap-2 py-6 justify-center text-slate-400 text-xs bg-[#0B0F17] border border-[#1F2937] rounded-lg">
-                    <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                    در حال بارگذاری متغیرهای محیطی پروژه...
-                  </div>
-                ) : editEnvMode === 'raw' ? (
-                  <div className="space-y-1.5">
-                    <textarea
-                      dir="ltr"
-                      rows={Math.min(14, Math.max(6, editEnvRawText.split('\n').length + 1))}
-                      value={editEnvRawText}
-                      onChange={(e) => setEditEnvRawText(e.target.value)}
-                      placeholder={'DATABASE_URL=postgresql://...\nAPI_SECRET=...'}
-                      className="w-full bg-[#070B12] border border-[#1F2937] rounded-lg p-3 text-emerald-200 font-mono text-[11px] leading-relaxed focus:outline-none focus:border-sky-500"
-                    />
-                    <p className="text-[11px] text-slate-500">
-                      هر خط به فرمت <span className="font-mono">KEY=VALUE</span> باشد. خطوط کامنت (<span className="font-mono">#</span>) و پیشوند <span className="font-mono">export</span> به‌صورت خودکار پردازش می‌شوند.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {editEnvRows.length === 0 ? (
-                      <div className="text-[11px] text-slate-500 bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-4 text-center">
-                        هنوز متغیر محیطی برای این پروژه ثبت نشده است. می‌توانید متغیر جدید اضافه کنید یا فایل <span className="font-mono">.env</span> بخوانید.
-                      </div>
-                    ) : (
-                      <div className="space-y-2 max-h-72 overflow-y-auto pl-1">
-                        {editEnvRows.map((row) => {
-                          const isVisible = editEnvShowAll || Boolean(editEnvRevealedIds[row.id]);
-                          return (
-                            <div key={row.id} className="flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                dir="ltr"
-                                value={row.key}
-                                onChange={(e) =>
-                                  setEditEnvRows((prev) =>
-                                    prev.map((item) =>
-                                      item.id === row.id ? { ...item, key: e.target.value } : item,
-                                    ),
-                                  )
-                                }
-                                placeholder="VARIABLE_NAME"
-                                className="w-[38%] bg-[#0B0F17] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-sky-200 font-mono text-[11px] focus:outline-none focus:border-sky-500"
-                              />
-                              <input
-                                type={isVisible ? 'text' : 'password'}
-                                dir="ltr"
-                                value={row.value}
-                                onChange={(e) =>
-                                  setEditEnvRows((prev) =>
-                                    prev.map((item) =>
-                                      item.id === row.id ? { ...item, value: e.target.value } : item,
-                                    ),
-                                  )
-                                }
-                                placeholder="مقدار متغیر"
-                                className="flex-1 bg-[#0B0F17] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:outline-none focus:border-sky-500"
-                              />
-                              <button
-                                type="button"
-                                title={isVisible ? 'مخفی کردن مقدار' : 'نمایش مقدار'}
-                                onClick={() =>
-                                  setEditEnvRevealedIds((prev) => ({
-                                    ...prev,
-                                    [row.id]: !isVisible,
-                                  }))
-                                }
-                                className="p-1.5 text-slate-400 hover:text-slate-100 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer"
-                              >
-                                {isVisible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                title="کپی مقدار"
-                                onClick={() => copyText(`edit-env-${row.id}`, row.value)}
-                                className="p-1.5 text-slate-400 hover:text-sky-400 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer"
-                              >
-                                {copiedKey === `edit-env-${row.id}` ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                title="حذف متغیر"
-                                onClick={() =>
-                                  setEditEnvRows((prev) => prev.filter((item) => item.id !== row.id))
-                                }
-                                className="p-1.5 text-slate-400 hover:text-red-400 bg-[#0B0F17] border border-[#1F2937] rounded-lg cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                    <div className="flex items-center justify-between gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const newId = makeEnvRowId();
-                          setEditEnvRows((prev) => [...prev, { id: newId, key: '', value: '' }]);
-                          setEditEnvRevealedIds((prev) => ({ ...prev, [newId]: true }));
-                          setEnvPreviewLoaded(true);
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        افزودن متغیر جدید
-                      </button>
-                      <span className="text-[11px] text-slate-500">
-                        برای اعمال تغییرات روی کانتینر در حال اجرا، پس از ذخیره یک بار دیپلوی بزنید.
-                      </span>
-                    </div>
-                  </div>
-                )}
+              <div className="pt-3 border-t border-[#1F2937]">
+                <EnvEditorPanel
+                  title="مدیریت متغیرهای محیطی (.env)"
+                  fileSlug={editingProject.slug}
+                  rows={editEnvRows}
+                  rawText={editEnvRawText}
+                  mode={editEnvMode}
+                  showAll={editEnvShowAll}
+                  loading={envPreviewLoading}
+                  importingSource={editEnvImporting}
+                  error={envPreviewError}
+                  notice={editEnvNotice}
+                  workspaceEnvExists={editEnvWorkspaceExists}
+                  onRowsChange={(next) => {
+                    setEditEnvRows(next);
+                    setEnvPreviewLoaded(true);
+                  }}
+                  onRawTextChange={(next) => {
+                    setEditEnvRawText(next);
+                    setEnvPreviewLoaded(true);
+                  }}
+                  onModeChange={handleSwitchEditEnvMode}
+                  onShowAllChange={setEditEnvShowAll}
+                  onImportEntries={applyImportedEditEnvEntries}
+                  onImportFromWorkspace={(mode) => void handleImportEditEnvFromSource('workspace', mode)}
+                  onImportFromRepo={(mode) => void handleImportEditEnvFromSource('repo', mode)}
+                  onClearAll={() => {
+                    setEditEnvRows([]);
+                    setEditEnvRawText('');
+                    setEnvPreviewLoaded(true);
+                    setEditEnvNotice('تمام متغیرها پاک شدند. برای اعمال نهایی «ذخیره» را بزنید.');
+                  }}
+                  helperText="برای اعمال تغییرات روی کانتینر، پس از ذخیره دیپلوی بزنید."
+                />
               </div>
 
               <div className="pt-3 border-t border-[#1F2937] flex justify-end gap-3">
@@ -2498,6 +2261,86 @@ export function ProjectsPage({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Project .env Quick Manager Modal */}
+      {envModalProject && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-[#111827] border border-[#1F2937] rounded-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-6 py-4 border-b border-[#1F2937] flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">
+                  فایل .env و متغیرهای پروژه: {envModalProject.name}
+                </h2>
+                <p className="text-xs font-mono text-slate-400 mt-0.5">
+                  {envModalProject.slug} · {envModalProject.branch}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEnvModalProject(null)}
+                className="text-slate-400 hover:text-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4 text-xs">
+              <EnvEditorPanel
+                title="متغیرهای محیطی پروژه (.env)"
+                fileSlug={envModalProject.slug}
+                rows={envModalRows}
+                rawText={envModalRawText}
+                mode={envModalMode}
+                showAll={envModalShowAll}
+                loading={envModalLoading}
+                importingSource={envModalImporting}
+                error={envModalError}
+                notice={envModalNotice}
+                workspaceEnvExists={envModalWorkspaceExists}
+                onRowsChange={setEnvModalRows}
+                onRawTextChange={setEnvModalRawText}
+                onModeChange={handleSwitchEnvModalMode}
+                onShowAllChange={setEnvModalShowAll}
+                onImportEntries={handleImportEnvModalEntries}
+                onImportFromWorkspace={(mode) => void handleImportEnvModalFromSource('workspace', mode)}
+                onImportFromRepo={(mode) => void handleImportEnvModalFromSource('repo', mode)}
+                onClearAll={() => {
+                  setEnvModalRows([]);
+                  setEnvModalRawText('');
+                  setEnvModalNotice('تمام متغیرها پاک شدند. برای ثبت نهایی ذخیره را بزنید.');
+                }}
+                helperText="می‌توانید خروجی بگیرید، روی سیستم ادیت کنید و دوباره همینجا رها کنید."
+              />
+
+              <div className="pt-4 border-t border-[#1F2937] flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEnvModalProject(null)}
+                  className="px-3.5 py-2 text-slate-300 hover:text-slate-100 cursor-pointer"
+                >
+                  بستن
+                </button>
+                <button
+                  type="button"
+                  disabled={envModalSaving || envModalLoading}
+                  onClick={() => void handleSaveProjectEnvModal(false)}
+                  className="px-4 py-2 bg-[#1F2937] hover:bg-slate-700 disabled:opacity-50 text-slate-100 font-medium rounded-lg cursor-pointer"
+                >
+                  {envModalSaving ? 'در حال ذخیره...' : 'فقط ذخیره'}
+                </button>
+                <button
+                  type="button"
+                  disabled={envModalSaving || envModalLoading}
+                  onClick={() => void handleSaveProjectEnvModal(true)}
+                  className="px-4 py-2 bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg cursor-pointer"
+                >
+                  {envModalSaving ? 'در حال اعمال...' : 'ذخیره و دیپلوی مجدد'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

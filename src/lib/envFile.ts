@@ -10,6 +10,20 @@ export function isValidEnvKey(key: string): boolean {
 }
 
 /**
+ * Formats a single .env value so export -> edit -> re-import round-trips cleanly.
+ * Quotes only when value has leading/trailing whitespace or contains quotes.
+ */
+export function formatEnvValue(rawValue: string): string {
+  const cleaned = String(rawValue ?? '').replace(/[\r\n]+/g, ' ');
+  if (cleaned === '') return '';
+  const needsQuotes =
+    /^\s|\s$/.test(cleaned) || cleaned.includes('"') || cleaned.includes("'");
+  if (!needsQuotes) return cleaned;
+  const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+/**
  * Parses standard .env file text:
  * - Ignores blank lines and # comments
  * - Supports optional leading `export `
@@ -54,7 +68,7 @@ export function parseEnvText(raw: string): EnvEntryRow[] {
 export function serializeEnvRows(rows: EnvEntryRow[]): string {
   return rows
     .filter((r) => ENV_KEY_REGEX.test(r.key.trim()))
-    .map((r) => `${r.key.trim()}=${String(r.value ?? '').replace(/[\r\n]+/g, ' ')}`)
+    .map((r) => `${r.key.trim()}=${formatEnvValue(r.value)}`)
     .join('\n');
 }
 

@@ -2083,7 +2083,7 @@ app.get('/api/projects/:id/env', requireAuth, async (req: AuthenticatedRequest, 
       }));
     }
 
-    const rawEnvText = entries.map((e) => `${e.key}=${e.value}`).join('\n');
+    const rawEnvText = entries.map((e) => `${e.key}=${formatDotEnvValue(e.value)}`).join('\n');
 
     const wantDownload = req.query.download === '1' || req.query.download === 'true';
     if (wantDownload) {
@@ -2107,6 +2107,97 @@ app.get('/api/projects/:id/env', requireAuth, async (req: AuthenticatedRequest, 
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'خطا در خواندن متغیرهای محیطی پروژه',
+    });
+  }
+});
+
+function formatDotEnvValue(rawValue: string): string {
+  const cleaned = String(rawValue ?? '').replace(/[\r\n]+/g, ' ');
+  if (cleaned === '') return '';
+  const needsQuotes =
+    /^\s|\s$/.test(cleaned) || cleaned.includes('"') || cleaned.includes("'");
+  if (!needsQuotes) return cleaned;
+  return `"${cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+app.patch('/api/projects/:id/env', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const id = String(req.params.id || '');
+    const existing = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as ProjectRow | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'پروژه پیدا نشد.' });
+      return;
+    }
+    if (!canAccessResource(user, existing.owner_user_id)) {
+      res.status(403).json({ error: 'شما مجوز ویرایش متغیرهای محیطی این پروژه را ندارید.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const hasRawText = typeof body.rawEnvText === 'string';
+    const hasEnvObj =
+      body.envVars !== undefined &&
+      body.envVars !== null &&
+      typeof body.envVars === 'object' &&
+      !Array.isArray(body.envVars);
+
+    if (!hasRawText && !hasEnvObj) {
+      res.status(400).json({ error: 'لیست متغیرها یا متن فایل .env نامعتبر است.' });
+      return;
+    }
+
+    const replaceMode = body.replaceEnvVars !== false;
+    const nextEnv: Record<string, string> = replaceMode
+      ? {}
+      : safeJsonObject(decryptSecret(existing.env_vars_enc));
+
+    if (hasRawText) {
+      const parsed = parseDotEnvEntries(body.rawEnvText);
+      for (const item of parsed) {
+        nextEnv[item.key] = item.value;
+      }
+    } else if (hasEnvObj) {
+      for (const [k, v] of Object.entries(body.envVars as Record<string, string | null>)) {
+        const cleanKey = k.trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey)) continue;
+        if (v === null) {
+          delete nextEnv[cleanKey];
+        } else {
+          nextEnv[cleanKey] = String(v ?? '').replace(/[\r\n]+/g, ' ');
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE projects SET env_vars_enc = ?, updated_at = ? WHERE id = ?').run(
+      encryptSecret(JSON.stringify(nextEnv)),
+      now,
+      id,
+    );
+
+    try {
+      syncWorkspaceEnvFile(existing.slug, nextEnv, replaceMode);
+    } catch {
+      // Non-fatal: workspace .env will also be written on next deploy
+    }
+
+    let deployment: DeploymentRow | undefined;
+    if (body.redeploy === true) {
+      deployment = await triggerDeployment(id, 'manual');
+    }
+
+    const updated = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as ProjectRow;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      project: serializeProject(updated),
+      count: Object.keys(nextEnv).length,
+      redeployed: body.redeploy === true,
+      deployment,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'خطا در ذخیره متغیرهای محیطی پروژه',
     });
   }
 });
@@ -2218,9 +2309,10 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
 
     let envVarsEnc = existing.env_vars_enc;
     let updatedEnvMap: Record<string, string> | null = null;
+    let envReplaceMode = false;
     if (body.envVars && typeof body.envVars === 'object' && !Array.isArray(body.envVars)) {
-      const replaceMode = body.replaceEnvVars === true;
-      const nextEnv: Record<string, string> = replaceMode
+      envReplaceMode = body.replaceEnvVars === true;
+      const nextEnv: Record<string, string> = envReplaceMode
         ? {}
         : safeJsonObject(decryptSecret(existing.env_vars_enc));
       for (const [k, v] of Object.entries(body.envVars as Record<string, string | null>)) {
@@ -2270,7 +2362,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
 
     if (updatedEnvMap) {
       try {
-        syncWorkspaceEnvFile(existing.slug, updatedEnvMap, false);
+        syncWorkspaceEnvFile(existing.slug, updatedEnvMap, envReplaceMode);
       } catch {
         // Non-fatal: workspace .env will also be written on next deploy
       }
@@ -2801,7 +2893,7 @@ app.get('/api/services/:id/env', requireAuth, (req: AuthenticatedRequest, res) =
       key,
       value: String(value ?? '').replace(/[\r\n]+/g, ' '),
     }));
-    const rawEnvText = entries.map((e) => `${e.key}=${e.value}`).join('\n');
+    const rawEnvText = entries.map((e) => `${e.key}=${formatDotEnvValue(e.value)}`).join('\n');
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       serviceId: row.id,
@@ -2831,8 +2923,14 @@ app.patch('/api/services/:id/env', requireAuth, async (req: AuthenticatedRequest
     }
 
     const body = req.body ?? {};
-    if (!body.envVars || typeof body.envVars !== 'object' || Array.isArray(body.envVars)) {
-      res.status(400).json({ error: 'لیست متغیرهای محیطی نامعتبر است.' });
+    const hasRawText = typeof body.rawEnvText === 'string';
+    const hasEnvObj =
+      body.envVars !== undefined &&
+      body.envVars !== null &&
+      typeof body.envVars === 'object' &&
+      !Array.isArray(body.envVars);
+    if (!hasRawText && !hasEnvObj) {
+      res.status(400).json({ error: 'لیست متغیرها یا متن فایل .env نامعتبر است.' });
       return;
     }
 
@@ -2840,13 +2938,19 @@ app.patch('/api/services/:id/env', requireAuth, async (req: AuthenticatedRequest
     const nextEnv: Record<string, string> = replaceMode
       ? {}
       : safeJsonObject(decryptSecret(row.env_vars_enc));
-    for (const [k, v] of Object.entries(body.envVars as Record<string, string | null>)) {
-      const cleanKey = k.trim();
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey)) continue;
-      if (v === null) {
-        delete nextEnv[cleanKey];
-      } else {
-        nextEnv[cleanKey] = String(v ?? '').replace(/[\r\n]+/g, ' ');
+    if (hasRawText) {
+      for (const item of parseDotEnvEntries(body.rawEnvText)) {
+        nextEnv[item.key] = item.value;
+      }
+    } else if (hasEnvObj) {
+      for (const [k, v] of Object.entries(body.envVars as Record<string, string | null>)) {
+        const cleanKey = k.trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey)) continue;
+        if (v === null) {
+          delete nextEnv[cleanKey];
+        } else {
+          nextEnv[cleanKey] = String(v ?? '').replace(/[\r\n]+/g, ' ');
+        }
       }
     }
 
