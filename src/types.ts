@@ -108,6 +108,7 @@ export interface HostMetrics {
   uptimeSeconds: number;
   cpuCores: number;
   cpuLoadPercent: number;
+  cpuIowaitPercent?: number;
   loadAvg1m: number;
   memTotalMb: number;
   memUsedMb: number;

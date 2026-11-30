@@ -331,7 +331,16 @@ export function OverviewPage({
             {host ? `${host.cpuLoadPercent}%` : '—'}
           </div>
           <div className="text-xs text-slate-400 mt-1.5 font-mono tabular-nums">
-            {host ? `${host.cpuCores} هسته · بار ۱دقیقه‌ای ${host.loadAvg1m}` : ''}
+            {host ? (
+              <>
+                {host.cpuCores} هسته · بار ۱دقیقه‌ای {host.loadAvg1m}
+                {typeof host.cpuIowaitPercent === 'number' && host.cpuIowaitPercent >= 5 && (
+                  <span className="text-amber-400"> · I/O Wait {host.cpuIowaitPercent}%</span>
+                )}
+              </>
+            ) : (
+              ''
+            )}
           </div>
         </div>
 

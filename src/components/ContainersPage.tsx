@@ -426,10 +426,16 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                   <div className="flex items-center justify-between text-[11px] text-slate-300 font-mono tabular-nums">
                     <span className="font-sans text-slate-400">
                       فضای آزاد سرور:{' '}
-                      <strong className="text-slate-100 font-mono">{hostDisk.freeGb} GB</strong> از{' '}
-                      <span className="font-mono">{hostDisk.totalGb} GB</span>
+                      <strong dir="ltr" className="inline-block text-slate-100 font-mono">
+                        {hostDisk.freeGb} GB
+                      </strong>{' '}
+                      از{' '}
+                      <span dir="ltr" className="inline-block font-mono">
+                        {hostDisk.totalGb} GB
+                      </span>
                     </span>
                     <span
+                      dir="ltr"
                       className={
                         hostDisk.percent >= 90
                           ? 'text-red-400 font-semibold'
@@ -462,9 +468,11 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                     <span key={cat.type} className="inline-flex items-center gap-1.5">
                       {idx > 0 && <span className="text-slate-600">·</span>}
                       <span className="text-slate-300 font-sans">{formatDockerCategoryLabel(cat.type)}:</span>
-                      <span>{cat.size}</span>
+                      <span dir="ltr">{cat.size}</span>
                       {hasReclaimableSpace(cat) && (
-                        <span className="text-amber-400">({cat.reclaimable} قابل آزادسازی)</span>
+                        <span className="text-amber-400">
+                          (<span dir="ltr">{cat.reclaimable}</span> قابل آزادسازی)
+                        </span>
                       )}
                     </span>
                   ))}
@@ -665,7 +673,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                         ? ` (${pruneResult.breakdown.volumesDeleted} مورد)`
                         : ''}
                     </div>
-                    <div className="text-emerald-300 font-semibold mt-0.5">
+                    <div dir="ltr" className="text-emerald-300 font-semibold mt-0.5 text-right">
                       {pruneResult.breakdown.volumes}
                     </div>
                   </div>
@@ -678,7 +686,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                           ? ` (${pruneResult.breakdown.containersDeleted})`
                           : ''}
                       </div>
-                      <div className="text-slate-200 font-semibold mt-0.5">
+                      <div dir="ltr" className="text-slate-200 font-semibold mt-0.5 text-right">
                         {pruneResult.breakdown.containers}
                       </div>
                     </div>
@@ -689,7 +697,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                           ? ` (${pruneResult.breakdown.imagesDeleted})`
                           : ''}
                       </div>
-                      <div className="text-slate-200 font-semibold mt-0.5">
+                      <div dir="ltr" className="text-slate-200 font-semibold mt-0.5 text-right">
                         {pruneResult.breakdown.images}
                       </div>
                     </div>
@@ -700,7 +708,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                           ? ` (${pruneResult.breakdown.buildCacheDeleted})`
                           : ''}
                       </div>
-                      <div className="text-slate-200 font-semibold mt-0.5">
+                      <div dir="ltr" className="text-slate-200 font-semibold mt-0.5 text-right">
                         {pruneResult.breakdown.buildCache}
                       </div>
                     </div>
@@ -711,7 +719,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                           ? ` (${pruneResult.breakdown.workspacesDeleted})`
                           : ''}
                       </div>
-                      <div className="text-slate-200 font-semibold mt-0.5">
+                      <div dir="ltr" className="text-slate-200 font-semibold mt-0.5 text-right">
                         {pruneResult.breakdown.workspaces}
                       </div>
                     </div>
@@ -719,7 +727,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                 )}
                 <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-md px-2.5 py-1.5">
                   <div className="text-emerald-200/80 font-sans text-[10px]">مجموع آزادشده</div>
-                  <div className="text-emerald-300 font-bold mt-0.5">
+                  <div dir="ltr" className="text-emerald-300 font-bold mt-0.5 text-right">
                     {pruneResult.breakdown.totalReclaimed}
                   </div>
                 </div>
@@ -727,13 +735,13 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
               {pruneResult.breakdown.hostDiskBefore && pruneResult.breakdown.hostDiskAfter && (
                 <div className="text-[11px] text-slate-300 flex flex-wrap items-center gap-2 font-mono tabular-nums">
                   <span className="font-sans text-slate-400">فضای آزاد دیسک سرور:</span>
-                  <span>{pruneResult.breakdown.hostDiskBefore.freeGb} GB</span>
+                  <span dir="ltr">{pruneResult.breakdown.hostDiskBefore.freeGb} GB</span>
                   <span className="text-slate-500">←</span>
-                  <span className="text-emerald-300 font-semibold">
+                  <span dir="ltr" className="text-emerald-300 font-semibold">
                     {pruneResult.breakdown.hostDiskAfter.freeGb} GB
                   </span>
                   <span className="text-slate-500">
-                    (از {pruneResult.breakdown.hostDiskAfter.totalGb} GB)
+                    (از <span dir="ltr">{pruneResult.breakdown.hostDiskAfter.totalGb} GB</span>)
                   </span>
                 </div>
               )}

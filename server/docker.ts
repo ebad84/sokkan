@@ -719,6 +719,7 @@ export interface HostMetrics {
   uptimeSeconds: number;
   cpuCores: number;
   cpuLoadPercent: number;
+  cpuIowaitPercent: number;
   loadAvg1m: number;
   memTotalMb: number;
   memUsedMb: number;
@@ -727,6 +728,115 @@ export interface HostMetrics {
   diskUsedGb: number;
   diskPercent: number;
   sampledAt: string;
+}
+
+interface CpuTickSnapshot {
+  active: number;
+  iowait: number;
+  idleAll: number;
+  total: number;
+  capturedAt: number;
+}
+
+let prevCpuSnapshot: CpuTickSnapshot | null = null;
+let cachedCpuUsage: { cpuPercent: number; iowaitPercent: number; measuredAt: number } | null = null;
+
+function readCpuTicks(): CpuTickSnapshot {
+  const now = Date.now();
+  try {
+    const stat = fs.readFileSync('/proc/stat', 'utf8');
+    const firstLine = stat.split('\n')[0] ?? '';
+    if (firstLine.startsWith('cpu ')) {
+      const parts = firstLine
+        .trim()
+        .split(/\s+/)
+        .slice(1)
+        .map((n) => Number.parseInt(n, 10) || 0);
+      const [user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0] =
+        parts;
+      // Match btop/htop: active CPU excludes idle and iowait; guest/guest_nice are already included in user/nice
+      const active = user + nice + system + irq + softirq + steal;
+      const idleAll = idle + iowait;
+      const total = active + idleAll;
+      if (total > 0) {
+        return { active, iowait, idleAll, total, capturedAt: now };
+      }
+    }
+  } catch {
+    // Non-Linux or restricted /proc — fall back to Node os.cpus()
+  }
+
+  const cpus = os.cpus();
+  let active = 0;
+  let idle = 0;
+  for (const cpu of cpus) {
+    active += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.irq;
+    idle += cpu.times.idle;
+  }
+  return { active, iowait: 0, idleAll: idle, total: active + idle, capturedAt: now };
+}
+
+function computeCpuDelta(
+  prev: CpuTickSnapshot,
+  curr: CpuTickSnapshot,
+): { cpuPercent: number; iowaitPercent: number } | null {
+  const dTotal = curr.total - prev.total;
+  if (dTotal <= 0) return null;
+  const dActive = Math.max(0, curr.active - prev.active);
+  const dIowait = Math.max(0, curr.iowait - prev.iowait);
+  return {
+    cpuPercent: Number(Math.min(100, Math.max(0, (dActive / dTotal) * 100)).toFixed(1)),
+    iowaitPercent: Number(Math.min(100, Math.max(0, (dIowait / dTotal) * 100)).toFixed(1)),
+  };
+}
+
+async function sampleRealCpuUsage(): Promise<{ cpuPercent: number; iowaitPercent: number }> {
+  const now = Date.now();
+  // Avoid noisy zero-delta readings if multiple requests arrive within 1 second
+  if (cachedCpuUsage && now - cachedCpuUsage.measuredAt < 1000) {
+    return {
+      cpuPercent: cachedCpuUsage.cpuPercent,
+      iowaitPercent: cachedCpuUsage.iowaitPercent,
+    };
+  }
+
+  const snap1 = readCpuTicks();
+  if (prevCpuSnapshot && now - prevCpuSnapshot.capturedAt <= 120_000) {
+    const delta = computeCpuDelta(prevCpuSnapshot, snap1);
+    if (delta) {
+      prevCpuSnapshot = snap1;
+      cachedCpuUsage = { ...delta, measuredAt: now };
+      return delta;
+    }
+  }
+
+  // First call after startup (or stale snapshot > 2m): take a short 300ms live delta just like top/btop
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const snap2 = readCpuTicks();
+  prevCpuSnapshot = snap2;
+  const delta = computeCpuDelta(snap1, snap2) ?? { cpuPercent: 0, iowaitPercent: 0 };
+  cachedCpuUsage = { ...delta, measuredAt: Date.now() };
+  return delta;
+}
+
+function readRealMemoryUsage(): { totalBytes: number; usedBytes: number } {
+  try {
+    const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+    const totalMatch = meminfo.match(/^MemTotal:\s+(\d+)\s+kB/m);
+    const availMatch = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+    if (totalMatch && availMatch) {
+      const totalBytes = Number(totalMatch[1]) * 1024;
+      const availBytes = Number(availMatch[1]) * 1024;
+      if (totalBytes > 0) {
+        return { totalBytes, usedBytes: Math.max(0, totalBytes - availBytes) };
+      }
+    }
+  } catch {
+    // Non-Linux fallback
+  }
+  const totalBytes = os.totalmem();
+  const freeBytes = os.freemem();
+  return { totalBytes, usedBytes: Math.max(0, totalBytes - freeBytes) };
 }
 
 export interface HostDiskSnapshot {
@@ -781,16 +891,16 @@ export async function getSystemHostMetrics(): Promise<HostMetrics> {
   const cpus = os.cpus();
   const cpuCores = Math.max(1, cpus.length);
   const load1 = os.loadavg()[0] ?? 0;
-  const cpuLoadPercent = Number(Math.min(100, (load1 / cpuCores) * 100).toFixed(1));
 
-  const totalMemBytes = os.totalmem();
-  const freeMemBytes = os.freemem();
-  const usedMemBytes = Math.max(0, totalMemBytes - freeMemBytes);
+  const [cpuSample, disk] = await Promise.all([
+    sampleRealCpuUsage(),
+    getHostDiskSnapshot('/'),
+  ]);
+
+  const { totalBytes: totalMemBytes, usedBytes: usedMemBytes } = readRealMemoryUsage();
   const memTotalMb = Math.round(totalMemBytes / (1024 * 1024));
   const memUsedMb = Math.round(usedMemBytes / (1024 * 1024));
   const memPercent = Number(((usedMemBytes / Math.max(1, totalMemBytes)) * 100).toFixed(1));
-
-  const disk = await getHostDiskSnapshot('/');
 
   return {
     hostname: os.hostname(),
@@ -798,7 +908,8 @@ export async function getSystemHostMetrics(): Promise<HostMetrics> {
     arch: os.arch(),
     uptimeSeconds: Math.floor(os.uptime()),
     cpuCores,
-    cpuLoadPercent,
+    cpuLoadPercent: cpuSample.cpuPercent,
+    cpuIowaitPercent: cpuSample.iowaitPercent,
     loadAvg1m: Number(load1.toFixed(2)),
     memTotalMb,
     memUsedMb,
@@ -850,10 +961,22 @@ function formatBytesHuman(bytes: number): string {
 
 export async function getDockerDiskUsage(): Promise<DockerDiskCategory[]> {
   try {
-    const { stdout } = await execFileAsync('docker', ['system', 'df', '--format', '{{json .}}'], {
-      timeout: 45_000,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    let stdout = '';
+    try {
+      // Workaround for Docker Engine 29 / API v1.52 bug (moby/moby#51775) where active in-use images are falsely reported as 100% reclaimable
+      const res = await execFileAsync('docker', ['system', 'df', '--format', '{{json .}}'], {
+        timeout: 45_000,
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, DOCKER_API_VERSION: '1.51' },
+      });
+      stdout = res.stdout;
+    } catch {
+      const res = await execFileAsync('docker', ['system', 'df', '--format', '{{json .}}'], {
+        timeout: 45_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      stdout = res.stdout;
+    }
     const rows: DockerDiskCategory[] = [];
     for (const line of stdout.trim().split('\n')) {
       if (!line.trim()) continue;
@@ -1205,6 +1328,10 @@ async function pruneContainersApiOrCli(): Promise<{ bytes: number; text: string;
 
 async function pruneImagesApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
   // Docker Engine API: filters={"dangling":["false"]} prunes ALL unused images (equivalent to `docker image prune -a`)
+  let bytes = 0;
+  let deleted = 0;
+  let apiOk = false;
+
   try {
     const filters = encodeURIComponent(JSON.stringify({ dangling: ['false'] }));
     const res = await dockerRequest<{
@@ -1212,50 +1339,92 @@ async function pruneImagesApiOrCli(): Promise<{ bytes: number; text: string; del
       SpaceReclaimed?: number;
     }>('POST', `/images/prune?filters=${filters}`, undefined, PRUNE_CMD_TIMEOUT_MS);
     if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
-      const bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
-      const deleted = Array.isArray(res.data.ImagesDeleted)
+      bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
+      deleted = Array.isArray(res.data.ImagesDeleted)
         ? res.data.ImagesDeleted.filter((x) => Boolean(x.Deleted || x.Untagged)).length
         : 0;
-      return { bytes, text: formatBytesHuman(bytes), deleted };
+      apiOk = true;
     }
-    throw new Error(extractDockerErrorMessage(res.data, `HTTP ${res.status}`));
   } catch {
-    const out = await execFileAsync('docker', ['image', 'prune', '-a', '-f'], {
-      timeout: PRUNE_CMD_TIMEOUT_MS,
-      maxBuffer: PRUNE_MAX_BUFFER_BYTES,
-    });
-    const parsed = extractReclaimedSpace(out.stdout);
-    const deleted = out.stdout
-      .split(/\r?\n/)
-      .filter((l) => /^(deleted|untagged):/i.test(l.trim())).length;
-    return { bytes: parsed.bytes, text: parsed.text, deleted };
+    apiOk = false;
   }
+
+  // Fallback or verification pass via CLI if API failed or returned 0 bytes
+  if (!apiOk || bytes === 0) {
+    try {
+      const out = await execFileAsync('docker', ['image', 'prune', '-a', '-f'], {
+        timeout: PRUNE_CMD_TIMEOUT_MS,
+        maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+      });
+      const parsed = extractReclaimedSpace(out.stdout);
+      const cliDeleted = out.stdout
+        .split(/\r?\n/)
+        .filter((l) => /^(deleted|untagged):/i.test(l.trim())).length;
+      bytes += parsed.bytes;
+      deleted += cliDeleted;
+      apiOk = true;
+    } catch (err) {
+      if (!apiOk) throw err;
+    }
+  }
+
+  return { bytes, text: formatBytesHuman(bytes), deleted };
 }
 
 async function pruneBuildCacheApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
-  // Docker Engine API: POST /build/prune?all=true removes all BuildKit & legacy builder cache with exact SpaceReclaimed bytes
+  // Pass 1: Docker Engine API POST /build/prune?all=true (with reserved-space=0 on newer daemons)
+  let bytes = 0;
+  let deleted = 0;
+  let apiOk = false;
+
   try {
-    const res = await dockerRequest<{
+    let res = await dockerRequest<{
       CachesDeleted?: string[] | null;
       SpaceReclaimed?: number;
-    }>('POST', '/build/prune?all=true', undefined, PRUNE_CMD_TIMEOUT_MS);
-    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
-      const bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
-      const deleted = Array.isArray(res.data.CachesDeleted) ? res.data.CachesDeleted.length : 0;
-      return { bytes, text: formatBytesHuman(bytes), deleted };
+    }>('POST', '/build/prune?all=true&reserved-space=0', undefined, PRUNE_CMD_TIMEOUT_MS);
+    if (res.status === 400) {
+      res = await dockerRequest<{
+        CachesDeleted?: string[] | null;
+        SpaceReclaimed?: number;
+      }>('POST', '/build/prune?all=true', undefined, PRUNE_CMD_TIMEOUT_MS);
     }
-    throw new Error(extractDockerErrorMessage(res.data, `HTTP ${res.status}`));
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      bytes = Math.max(0, Number(res.data.SpaceReclaimed ?? 0));
+      deleted = Array.isArray(res.data.CachesDeleted) ? res.data.CachesDeleted.length : 0;
+      apiOk = true;
+    }
   } catch {
-    const out = await execFileAsync('docker', ['builder', 'prune', '-a', '-f'], {
-      timeout: PRUNE_CMD_TIMEOUT_MS,
-      maxBuffer: PRUNE_MAX_BUFFER_BYTES,
-    });
-    const parsed = extractReclaimedSpace(out.stdout);
-    const deleted = out.stdout
-      .split(/\r?\n/)
-      .filter((l) => /^[a-z0-9]{12,}$/i.test(l.trim())).length;
-    return { bytes: parsed.bytes, text: parsed.text, deleted };
+    apiOk = false;
   }
+
+  // Pass 2: Also invoke `docker buildx prune -a -f` (or `docker builder prune -a -f`) to catch BuildKit/buildx caches
+  if (!apiOk || bytes === 0) {
+    try {
+      let out: { stdout: string; stderr: string };
+      try {
+        out = await execFileAsync('docker', ['buildx', 'prune', '-a', '-f'], {
+          timeout: PRUNE_CMD_TIMEOUT_MS,
+          maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+        });
+      } catch {
+        out = await execFileAsync('docker', ['builder', 'prune', '-a', '-f'], {
+          timeout: PRUNE_CMD_TIMEOUT_MS,
+          maxBuffer: PRUNE_MAX_BUFFER_BYTES,
+        });
+      }
+      const parsed = extractReclaimedSpace(out.stdout);
+      const cliDeleted = out.stdout
+        .split(/\r?\n/)
+        .filter((l) => /^[a-z0-9]{12,}$/i.test(l.trim())).length;
+      bytes += parsed.bytes;
+      deleted += cliDeleted;
+      apiOk = true;
+    } catch (err) {
+      if (!apiOk) throw err;
+    }
+  }
+
+  return { bytes, text: formatBytesHuman(bytes), deleted };
 }
 
 async function pruneVolumesApiOrCli(): Promise<{ bytes: number; text: string; deleted: number }> {
