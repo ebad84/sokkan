@@ -4,6 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { X509Certificate } from 'node:crypto';
+import { rootCertificates } from 'node:tls';
 
 const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
 const blocks = [...dockerfile.matchAll(/RUN set -eux; \\\n[\s\S]*?rm -rf \/var\/lib\/apt\/lists\/\*/g)].map(m => m[0]);
@@ -48,5 +50,26 @@ fi
         rmSync(dir, { recursive: true, force: true });
       }
     }
+  }
+});
+
+
+test('Node base bootstraps system CA roots in both build stages', () => {
+  assert.match(dockerfile, /FROM nodebase AS builder/);
+  assert.match(dockerfile, /FROM nodebase\nWORKDIR/);
+  const caLine = dockerfile.split('\n').find(line => line.startsWith('RUN node -e '));
+  assert.ok(caLine);
+  const dir = mkdtempSync(join(tmpdir(), 'sokkan-ca-test-'));
+  try {
+    const certDir = join(dir, 'certs');
+    const cmd = caLine.slice(4).replaceAll('/etc/ssl/certs', certDir);
+    execFileSync('/bin/sh', ['-c', cmd], { stdio: 'pipe' });
+    const pem = readFileSync(join(certDir, 'ca-certificates.crt'), 'utf8');
+    const certs = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+    assert.equal(certs.length, rootCertificates.length);
+    assert.ok(certs.length > 0);
+    for (const cert of certs) new X509Certificate(cert);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
