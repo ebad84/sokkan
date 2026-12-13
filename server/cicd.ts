@@ -28,6 +28,7 @@ import { resolveGitHubTokenForRepo } from './githubApp.ts';
 import { validateContainerCommand } from './containerCommand.ts';
 import { projectResourceArgs } from './resourceLimits.ts';
 import { deploymentTimeoutSignal, getDeploymentTimeoutMinutes } from './deploymentTimeout.ts';
+import { prepareFreshCloneWorkspace } from './workspaceSafety.ts';
 
 export interface DeployProgressEvent {
   current_step: string;
@@ -619,10 +620,7 @@ async function executePipeline(
     setDeployProgress(deploymentId, 'git', `دریافت سورس‌کد از شاخه ${branch}...`, 15);
     if (!fs.existsSync(path.join(workspaceDir, '.git'))) {
       appendDeployLog(deploymentId, `کلون کردن مخزن در ${workspaceDir}...`, secretsToMask);
-      if (fs.existsSync(workspaceDir)) {
-        fs.rmSync(workspaceDir, { recursive: true, force: true });
-      }
-      fs.mkdirSync(workspaceDir, { recursive: true });
+      prepareFreshCloneWorkspace(workspaceDir);
       const cloneCode = await runCommandSafe(
         'git',
         [...gitAuthArgs, 'clone', '--branch', branch, '--single-branch', canonicalUrl, '.'],
