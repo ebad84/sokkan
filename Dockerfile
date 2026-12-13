@@ -4,9 +4,10 @@ FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
 RUN set -eux; \
-    if ! apt-get update -o Acquire::http::Timeout=10 -o Acquire::Retries=1; then \
-      sed -i 's|http://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g; s|https://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
-      apt-get update; \
+    sed -i 's|http://deb.debian.org/debian|https://deb.debian.org/debian|g' /etc/apt/sources.list.d/debian.sources; \
+    if ! apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; then \
+      sed -i 's|https://deb.debian.org/debian|https://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources; \
+      apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; \
     fi; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 make g++; \
     rm -rf /var/lib/apt/lists/*
@@ -21,9 +22,10 @@ FROM node:22-bookworm-slim
 WORKDIR /app
 
 RUN set -eux; \
-    if ! apt-get update -o Acquire::http::Timeout=10 -o Acquire::Retries=1; then \
-      sed -i 's|http://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g; s|https://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
-      apt-get update; \
+    sed -i 's|http://deb.debian.org/debian|https://deb.debian.org/debian|g' /etc/apt/sources.list.d/debian.sources; \
+    if ! apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; then \
+      sed -i 's|https://deb.debian.org/debian|https://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources; \
+      apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; \
     fi; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates; \
     rm -rf /var/lib/apt/lists/*
