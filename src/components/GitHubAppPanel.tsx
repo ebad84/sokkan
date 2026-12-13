@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../api';
+import { searchGitHubOrganizations } from '../githubOrganizations';
 import type { GitHubAppRepo, GitHubAppStatus } from '../types';
 
 interface GitHubAppPanelProps {
@@ -40,6 +41,11 @@ export function GitHubAppPanel({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [customAppName, setCustomAppName] = useState('');
   const [organization, setOrganization] = useState('');
+  const [accountType, setAccountType] = useState<'personal' | 'organization'>('personal');
+  const [selectedOrganization, setSelectedOrganization] = useState(false);
+  const [organizationResults, setOrganizationResults] = useState<string[]>([]);
+  const [organizationSearchError, setOrganizationSearchError] = useState('');
+  const [searchingOrganizations, setSearchingOrganizations] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -67,7 +73,26 @@ export function GitHubAppPanel({
     return () => window.removeEventListener('message', handleMessage);
   }, [onStatusChanged]);
 
+  useEffect(() => {
+    const query = organization.trim();
+    if (accountType !== 'organization' || selectedOrganization || query.length < 2) {
+      setOrganizationResults([]); setOrganizationSearchError(''); setSearchingOrganizations(false); return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setSearchingOrganizations(true); setOrganizationSearchError('');
+      try {
+        const results = await searchGitHubOrganizations(query, controller.signal);
+        if (!controller.signal.aborted) setOrganizationResults(results);
+      } catch {
+        if (!controller.signal.aborted) { setOrganizationResults([]); setOrganizationSearchError('جستجو در دسترس نیست؛ نام سازمان را دستی وارد کنید.'); }
+      } finally { if (!controller.signal.aborted) setSearchingOrganizations(false); }
+    }, 350);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [organization, accountType, selectedOrganization]);
+
   const handleOneClickConnect = async () => {
+    if (accountType === 'organization' && !organization.trim()) { setError('نام سازمان گیتهاب را وارد یا انتخاب کنید.'); return; }
     setConnecting(true);
     setError('');
     setNotice('');
@@ -86,7 +111,7 @@ export function GitHubAppPanel({
         body: JSON.stringify({
           baseUrl: window.location.origin,
           appName: customAppName.trim() || undefined,
-          organization: organization.trim() || undefined,
+          organization: accountType === 'organization' ? organization.trim() : undefined,
         }),
       });
 
@@ -228,7 +253,7 @@ export function GitHubAppPanel({
                 className="px-3 py-2 text-xs text-slate-300 hover:text-slate-100 bg-[#0B0F17] border border-[#1F2937] hover:border-slate-600 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <Settings2 className="w-3.5 h-3.5" />
-                تنظیمات نام / سازمان
+                تنظیم نام اپلیکیشن
               </button>
               <button
                 type="button"
@@ -339,6 +364,31 @@ export function GitHubAppPanel({
         </div>
       </div>
 
+      {!status.connected && isAdmin && (
+        <div className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-4 space-y-3 text-xs">
+          <div className="text-slate-300 font-medium">ساخت GitHub App برای:</div>
+          <div className="flex flex-wrap gap-2" role="group" aria-label="نوع حساب گیتهاب">
+            <button type="button" aria-pressed={accountType === 'personal'} onClick={() => setAccountType('personal')} className={`px-3 py-2 rounded-lg border cursor-pointer ${accountType === 'personal' ? 'border-sky-400 text-sky-300 bg-sky-500/10' : 'border-slate-700 text-slate-300'}`}>حساب شخصی</button>
+            <button type="button" aria-pressed={accountType === 'organization'} onClick={() => setAccountType('organization')} className={`px-3 py-2 rounded-lg border cursor-pointer ${accountType === 'organization' ? 'border-sky-400 text-sky-300 bg-sky-500/10' : 'border-slate-700 text-slate-300'}`}>سازمان (Organization)</button>
+          </div>
+          {accountType === 'organization' && (
+            <div className="space-y-2">
+              <label htmlFor="github-organization" className="block text-slate-300">نام سازمان گیتهاب</label>
+              <input id="github-organization" type="text" value={organization} autoComplete="off" maxLength={39}
+                onChange={(e) => { setOrganization(e.target.value); setSelectedOrganization(false); setOrganizationResults([]); }}
+                placeholder="مثال: my-company-org" dir="ltr" className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+              <p className="text-slate-400">جستجو در سازمان‌های عمومی GitHub است، نه فهرست عضویت‌های شما. نام سازمان را می‌توانید دستی هم وارد کنید.</p>
+              {searchingOrganizations && <p className="text-slate-400">در حال جستجو...</p>}
+              {organizationSearchError && <p className="text-amber-300">{organizationSearchError}</p>}
+              {organizationResults.length > 0 && <div className="max-h-40 overflow-y-auto border border-slate-700 rounded-lg" aria-label="نتایج جستجوی سازمان">
+                {organizationResults.map(login => <button key={login} type="button" onClick={() => { setOrganization(login); setSelectedOrganization(true); setOrganizationResults([]); }} className="w-full px-3 py-2 text-left font-mono text-slate-200 hover:bg-slate-800 cursor-pointer" dir="ltr">{login}</button>)}
+              </div>}
+              <p className="text-slate-400">ساخت و نصب اپ همچنان به مجوز سازمان در GitHub نیاز دارد.</p>
+            </div>
+          )}
+        </div>
+      )}
+
       {!status.connected && isAdmin && showAdvanced && (
         <div className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           <div>
@@ -350,19 +400,6 @@ export function GitHubAppPanel({
               value={customAppName}
               onChange={(e) => setCustomAppName(e.target.value)}
               placeholder="مثال: sokkan-myserver (خالی = خودکار)"
-              dir="ltr"
-              className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-sky-500"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-300 mb-1">
-              سازمان گیتهاب / Organization (اختیاری — خالی = حساب شخصی)
-            </label>
-            <input
-              type="text"
-              value={organization}
-              onChange={(e) => setOrganization(e.target.value)}
-              placeholder="مثال: my-company-org"
               dir="ltr"
               className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-sky-500"
             />
