@@ -27,6 +27,7 @@ import {
 import { resolveGitHubTokenForRepo } from './githubApp.ts';
 import { validateContainerCommand } from './containerCommand.ts';
 import { projectResourceArgs } from './resourceLimits.ts';
+import { deploymentTimeoutSignal, getDeploymentTimeoutMinutes } from './deploymentTimeout.ts';
 
 export interface DeployProgressEvent {
   current_step: string;
@@ -269,7 +270,7 @@ function appendDeployLog(deploymentId: string, line: string, secretsToMask: stri
   }
 }
 
-function runCommandSafe(
+export function runCommandSafe(
   cmd: string,
   args: string[],
   cwd: string,
@@ -277,12 +278,14 @@ function runCommandSafe(
   extraEnv?: Record<string, string>,
   secretsToMask: string[] = [],
 ): Promise<number> {
+  const minutes = getDeploymentTimeoutMinutes();
+  const signal = deploymentTimeoutSignal(minutes);
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd,
       shell: false,
-      // Stop commands that would otherwise occupy a deployment slot indefinitely.
-      signal: AbortSignal.timeout(30 * 60 * 1000),
+      // Changes apply to commands started after saving the setting.
+      signal,
       env: {
         ...process.env,
         DOCKER_BUILDKIT: '1',
@@ -306,7 +309,7 @@ function runCommandSafe(
       }
     });
 
-    child.on('error', (err) => reject(err));
+    child.on('error', (err) => reject(signal?.aborted ? new Error(`مهلت ${minutes} دقیقه‌ای اجرای دستور به پایان رسید.`) : err));
     child.on('close', (code) => resolve(code ?? 1));
   });
 }
@@ -326,10 +329,13 @@ function dockerLoginGhcr(
   deploymentId: string,
   secretsToMask: string[] = [],
 ): Promise<number> {
+  const minutes = getDeploymentTimeoutMinutes();
+  const signal = deploymentTimeoutSignal(minutes);
   return new Promise((resolve, reject) => {
     const child = spawn('docker', ['login', 'ghcr.io', '-u', username, '--password-stdin'], {
       cwd,
       shell: false,
+      signal,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     });
     child.stdout.on('data', (chunk: Buffer) => {
@@ -342,7 +348,7 @@ function dockerLoginGhcr(
         if (l.trim()) appendDeployLog(deploymentId, l, secretsToMask);
       }
     });
-    child.on('error', (err) => reject(err));
+    child.on('error', (err) => reject(signal?.aborted ? new Error(`مهلت ${minutes} دقیقه‌ای ورود به رجیستری به پایان رسید.`) : err));
     child.on('close', (code) => resolve(code ?? 1));
     child.stdin.write(token + '\n');
     child.stdin.end();

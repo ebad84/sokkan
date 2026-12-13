@@ -1,5 +1,6 @@
 import { validateContainerCommand } from './server/containerCommand.ts';
 import 'dotenv/config';
+import { DEPLOYMENT_TIMEOUT_KEY, getDeploymentTimeoutMinutes, isValidDeploymentTimeout } from './server/deploymentTimeout.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -895,6 +896,21 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
 });
 
 // Admin Users Management
+app.get('/api/settings/deployment', requireAuth, requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ timeoutMinutes: getDeploymentTimeoutMinutes() });
+});
+
+app.patch('/api/settings/deployment', requireAuth, requireAdmin, (req, res) => {
+  const value: unknown = req.body?.timeoutMinutes;
+  if (!isValidDeploymentTimeout(value)) {
+    res.status(400).json({ error: 'زمان باید عدد صحیح بین ۰ تا ۱۴۴۰ دقیقه باشد؛ صفر محدودیت را غیرفعال می‌کند.' });
+    return;
+  }
+  setSetting(DEPLOYMENT_TIMEOUT_KEY, String(value));
+  res.json({ timeoutMinutes: value });
+});
+
 app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
   const rows = db.prepare('SELECT * FROM users ORDER BY created_at ASC').all() as UserRow[];
   const serialized = rows.map((u) => {
@@ -3437,6 +3453,7 @@ function buildFullBackupPayload(): Record<string, unknown> {
     app: 'sokkan',
     exportedAt: new Date().toISOString(),
     includesSecrets: true,
+    deploymentTimeoutMinutes: getDeploymentTimeoutMinutes(),
     securityNote:
       'این فایل پشتیبان کامل شامل تمام کاربران و هش رمز عبور، شبکه‌های خصوصی، توکن‌های گیتهاب، کلیدهای وب‌هوک، متغیرهای محیطی (.env)، رمز سرویس‌ها و دیتابیس‌ها، رمز Beszel و تنظیمات Caddyfile است. آن را در جای امن نگهداری کنید.',
     users: users.map((u) => ({
@@ -3635,6 +3652,13 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
     };
 
     const runRestoreTx = db.transaction(() => {
+      if (requestedMode === 'replace' && data.deploymentTimeoutMinutes !== undefined) {
+        if (isValidDeploymentTimeout(data.deploymentTimeoutMinutes)) {
+          setSetting(DEPLOYMENT_TIMEOUT_KEY, String(data.deploymentTimeoutMinutes));
+        } else {
+          warnings.push('زمان پایپ‌لاین در پشتیبان نامعتبر بود و تغییر نکرد.');
+        }
+      }
       if (schemaVersion === 2 && requestedMode === 'replace') {
         db.prepare('DELETE FROM network_attachments').run();
         db.prepare('DELETE FROM deployments').run();

@@ -46,6 +46,16 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   const login = await request('/api/auth/login', 'POST', { username: 'member', password: 'Member-pass-123' });
   assert.equal(login.status, 200);
   const member = login.data.token as string;
+  assert.equal((await request('/api/settings/deployment', 'GET', undefined, member)).status, 403);
+  assert.equal((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 60 }, member)).status, 403);
+  assert.deepEqual((await request('/api/settings/deployment', 'GET', undefined, admin)).data, { timeoutMinutes: 60 });
+  for (const invalid of [-1, 1.5, 1441, '60', null]) {
+    assert.equal((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: invalid }, admin)).status, 400);
+  }
+  assert.deepEqual((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 0 }, admin)).data, { timeoutMinutes: 0 });
+  assert.deepEqual((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 120 }, admin)).data, { timeoutMinutes: 120 });
+  assert.deepEqual((await request('/api/settings/deployment', 'GET', undefined, admin)).data, { timeoutMinutes: 120 });
+  assert.equal((await request('/api/backup/export', 'GET', undefined, admin)).data.deploymentTimeoutMinutes, 120);
   assert.equal((await request('/api/github/app/repos', 'GET', undefined, member)).status, 403);
   assert.equal((await request('/api/github/app/branches', 'GET', undefined, member)).status, 403);
   assert.equal((await request('/api/projects', 'POST', { repoUrl: 'example/test', buildMode: 'compose' }, member)).status, 403);
@@ -73,4 +83,11 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   assert.equal((await request('/api/projects', 'GET', undefined, member)).status, 401);
   assert.equal((await request('/api/auth/change-password', 'POST', { currentPassword: 'Admin-pass-123', newPassword: 'Admin-new-pass-123' }, admin)).status, 200);
   assert.equal((await request('/api/users', 'GET', undefined, admin)).status, 401);
+  const newAdmin = (await request('/api/auth/login', 'POST', { username: 'admin', password: 'Admin-new-pass-123' })).data.token as string;
+  const backup = (await request('/api/backup/export', 'GET', undefined, newAdmin)).data;
+  assert.equal((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 30 }, newAdmin)).status, 200);
+  const restored = await request('/api/backup/import', 'POST', { backup, mode: 'replace' }, newAdmin);
+  assert.equal(restored.status, 200);
+  assert.equal((await request('/api/settings/deployment', 'GET', undefined, restored.data.token)).data.timeoutMinutes, 120);
+
 });

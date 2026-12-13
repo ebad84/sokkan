@@ -472,6 +472,38 @@ export function ProjectsPage({
   onRefresh,
   onInspectDeployment,
 }: ProjectsPageProps) {
+  const [timeoutMinutes, setTimeoutMinutes] = useState('');
+  const [timeoutLoaded, setTimeoutLoaded] = useState(false);
+  const [timeoutSaving, setTimeoutSaving] = useState(false);
+  const [timeoutMessage, setTimeoutMessage] = useState('');
+  const [timeoutError, setTimeoutError] = useState('');
+  const loadDeploymentTimeout = useCallback(async () => {
+    setTimeoutError('');
+    try {
+      const data = await apiFetch<{ timeoutMinutes: number }>('/api/settings/deployment');
+      setTimeoutMinutes(String(data.timeoutMinutes));
+      setTimeoutLoaded(true);
+    } catch (err) {
+      setTimeoutLoaded(false);
+      setTimeoutError(err instanceof Error ? err.message : 'خطا در دریافت زمان پایپ‌لاین');
+    }
+  }, []);
+  useEffect(() => { if (isAdmin) void loadDeploymentTimeout(); }, [isAdmin, loadDeploymentTimeout]);
+  const saveDeploymentTimeout = async (e: FormEvent) => {
+    e.preventDefault();
+    setTimeoutSaving(true);
+    setTimeoutMessage('');
+    setTimeoutError('');
+    try {
+      const data = await apiFetch<{ timeoutMinutes: number }>('/api/settings/deployment', {
+        method: 'PATCH', body: JSON.stringify({ timeoutMinutes: Number(timeoutMinutes) }),
+      });
+      setTimeoutMinutes(String(data.timeoutMinutes));
+      setTimeoutMessage('تنظیمات ذخیره شد.');
+    } catch (err) {
+      setTimeoutError(err instanceof Error ? err.message : 'خطا در ذخیره زمان پایپ‌لاین');
+    } finally { setTimeoutSaving(false); }
+  };
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'building' | 'error'>('all');
   const hasBuildingProject =
@@ -1183,6 +1215,31 @@ export function ProjectsPage({
 
   return (
     <div className="space-y-6">
+      {isAdmin && (
+        <section className="bg-[#111827] border border-[#1F2937] rounded-xl p-5 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">مهلت دستورات دیپلوی</h3>
+            <p className="text-xs text-slate-400 mt-1">برای هر دستور جداگانه اعمال می‌شود؛ عدد ۰ محدودیت را غیرفعال می‌کند. تغییر روی دستورهای بعدی اعمال می‌شود، نه دستور در حال اجرا.</p>
+          </div>
+          {timeoutLoaded ? (
+            <form onSubmit={saveDeploymentTimeout} className="flex flex-wrap items-end gap-3">
+              <label className="text-xs text-slate-300">زمان (دقیقه)
+                <input type="number" min="0" max="1440" step="1" required dir="ltr" value={timeoutMinutes}
+                  onChange={(e) => setTimeoutMinutes(e.target.value)}
+                  className="block w-28 mt-1 bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100" />
+              </label>
+              <button type="submit" disabled={timeoutSaving} className="bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs rounded-lg px-4 py-2.5 cursor-pointer">
+                {timeoutSaving ? 'در حال ذخیره...' : 'ذخیره'}
+              </button>
+            </form>
+          ) : timeoutError ? (
+            <button type="button" onClick={() => void loadDeploymentTimeout()} className="text-xs text-sky-400 cursor-pointer">تلاش مجدد</button>
+          ) : <p className="text-xs text-slate-400">در حال دریافت تنظیمات...</p>}
+          {timeoutMessage && <p role="status" className="text-xs text-emerald-400">{timeoutMessage}</p>}
+          {timeoutError && <p role="alert" className="text-xs text-red-400">{timeoutError}</p>}
+        </section>
+      )}
+
       <GitHubAppPanel
         isAdmin={isAdmin}
         status={ghAppStatus}
