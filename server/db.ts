@@ -182,6 +182,7 @@ function ensureColumn(tableName: 'projects' | 'services' | 'deployments', column
 
 ensureColumn('projects', 'owner_user_id', "owner_user_id TEXT NOT NULL DEFAULT 'usr_admin'");
 ensureColumn('projects', 'private_network_id', 'private_network_id TEXT');
+ensureColumn('projects', 'compose_web_service', "compose_web_service TEXT NOT NULL DEFAULT ''");
 ensureColumn('projects', 'deploy_strategy', "deploy_strategy TEXT NOT NULL DEFAULT 'local'");
 ensureColumn('projects', 'ghcr_image', "ghcr_image TEXT NOT NULL DEFAULT ''");
 ensureColumn('projects', 'actions_compose_file', "actions_compose_file TEXT NOT NULL DEFAULT ''");
@@ -328,6 +329,7 @@ export interface ProjectRow {
   branch: string;
   build_mode: string;
   build_file_path: string;
+  compose_web_service: string;
   dockerfile_context: string;
   container_command_json: string;
   docker_run_args_json: string;

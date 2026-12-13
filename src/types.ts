@@ -219,6 +219,7 @@ export interface Project {
   actionsComposeFile: string;
   useGhcrMirror?: boolean;
   buildFilePath: string;
+  composeWebService: string;
   dockerfileContext: string;
   containerCommand: string[];
   dockerRunArgs: string[];

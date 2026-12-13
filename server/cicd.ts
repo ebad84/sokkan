@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { decryptSecret } from './crypto.ts';
-import { syncProjectsToCaddyfile } from './caddy.ts';
+import { getCaddyContainerName, syncProjectsToCaddyfile } from './caddy.ts';
 import {
   db,
   getResourcePrivateNetworks,
@@ -17,6 +17,7 @@ import {
   getSystemHostMetrics,
   isDockerAvailable,
   isGitAvailable,
+  inspectDockerNetwork,
 } from './docker.ts';
 import {
   fetchLatestGitHubCommit,
@@ -29,6 +30,8 @@ import { validateContainerCommand } from './containerCommand.ts';
 import { projectResourceArgs } from './resourceLimits.ts';
 import { deploymentTimeoutSignal, getDeploymentTimeoutMinutes } from './deploymentTimeout.ts';
 import { prepareFreshCloneWorkspace } from './workspaceSafety.ts';
+import { safeGitUpdateArgs } from './gitUpdate.ts';
+import { dockerCapture, prepareComposeIngress, verifyComposeIngress } from './composeDeploymentIngress.ts';
 
 export interface DeployProgressEvent {
   current_step: string;
@@ -656,14 +659,14 @@ async function executePipeline(
       }
       const resetCode = await runCommandSafe(
         'git',
-        ['reset', '--hard', `origin/${branch}`],
+        safeGitUpdateArgs,
         workspaceDir,
         deploymentId,
         undefined,
         secretsToMask,
       );
       if (resetCode !== 0) {
-        throw new Error(`به‌روزرسانی فایل‌های کاری با کد ${resetCode} ناموفق بود.`);
+        throw new Error(`به‌روزرسانی امن فایل‌های کاری با کد ${resetCode} ناموفق بود؛ تغییرات محلی یا تاریخچه شاخه را بررسی کنید.`);
       }
     }
 
@@ -699,6 +702,33 @@ async function executePipeline(
     }
 
     const containerName = `sokkan-${project.slug}`;
+    // Caddy's shared network is used only by the selected web service, not the entire stack.
+    const runCompose = async (composeFile: string, upFlags: string[], composeEnv?: Record<string, string>) => {
+      const baseArgs = ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', composeFile];
+      const shouldRoute = project.caddy_enabled === 1 && Boolean(project.domain.trim());
+      const capture = dockerCapture(workspaceDir, composeEnv, getDeploymentTimeoutMinutes() * 60_000);
+      let ingress: Awaited<ReturnType<typeof prepareComposeIngress>> | undefined;
+      try {
+        if (shouldRoute) {
+          ingress = await prepareComposeIngress(capture, baseArgs, project.compose_web_service, fallbackNetwork, containerName);
+          await ensureDockerNetwork(fallbackNetwork);
+          const caddyName = getCaddyContainerName();
+          await connectContainerToNetwork(caddyName, fallbackNetwork);
+          const network = await inspectDockerNetwork(fallbackNetwork);
+          if (!network || !network.containers.some(c => c.name === caddyName || c.id === caddyName)) {
+            throw new Error('اتصال Caddy به شبکه مشترک تأیید نشد؛ نام کانتینر و شبکه Caddy را بررسی کنید.');
+          }
+          appendDeployLog(deploymentId, `سرویس وب Compose: ${ingress.service}؛ شبکه ${fallbackNetwork} و نام ${containerName}.`);
+        }
+        const effectiveArgs = ingress ? [...baseArgs, '-f', ingress.override] : baseArgs;
+        const code = await runCommandSafe('docker', [...effectiveArgs, 'up', ...upFlags], workspaceDir, deploymentId, composeEnv, secretsToMask);
+        if (code !== 0) throw new Error(`اجرای docker compose ناموفق بود (کد ${code}).`);
+        if (ingress) {
+          await verifyComposeIngress(capture, effectiveArgs, ingress);
+          appendDeployLog(deploymentId, 'اتصال شبکه و نام مستعار سرویس وب Compose تأیید شد؛ آماده‌بودن برنامه بررسی نشده است.');
+        }
+      } finally { ingress?.cleanup(); }
+    };
 
     if (deployStrategy === 'github_actions') {
       const mirrorHost = getConfiguredGhcrMirror();
@@ -819,17 +849,7 @@ async function executePipeline(
 
           setDeployProgress(deploymentId, 'deploy', `راه‌اندازی سرویس‌ها (${composeFile})...`, 76);
           appendDeployLog(deploymentId, `اجرای سرویس‌ها بدون بیلد محلی (${composeFile})...`);
-          const upCode = await runCommandSafe(
-            'docker',
-            ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', activeComposeFile, 'up', '-d', '--no-build', '--remove-orphans'],
-            workspaceDir,
-            deploymentId,
-            composeEnv,
-            secretsToMask,
-          );
-          if (upCode !== 0) {
-            throw new Error(`اجرای docker compose ناموفق بود (کد ${upCode}).`);
-          }
+          await runCompose(activeComposeFile, ['-d', '--no-build', '--remove-orphans'], composeEnv);
         } finally {
           if (mirrorTempFile && fs.existsSync(mirrorTempFile)) {
             fs.rmSync(mirrorTempFile, { force: true });
@@ -925,17 +945,7 @@ async function executePipeline(
       );
       setDeployProgress(deploymentId, 'build', `ساخت و اجرای سرویس‌ها با BuildKit (${composeFile})...`, 30);
       appendDeployLog(deploymentId, `اجرای docker compose (BuildKit) با فایل ${composeFile}...`);
-      const upCode = await runCommandSafe(
-        'docker',
-        ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', composeFile, 'up', '-d', '--build', '--remove-orphans'],
-        workspaceDir,
-        deploymentId,
-        undefined,
-        secretsToMask,
-      );
-      if (upCode !== 0) {
-        throw new Error(`اجرای docker compose ناموفق بود (کد ${upCode}).`);
-      }
+      await runCompose(composeFile, ['-d', '--build', '--remove-orphans']);
     } else {
       const dockerfileRel = resolveConfinedBuildFile(
         workspaceDir,

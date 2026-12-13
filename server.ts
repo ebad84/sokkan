@@ -414,6 +414,7 @@ function serializeProject(p: ProjectRow) {
     actionsComposeFile: p.actions_compose_file || '',
     useGhcrMirror: p.use_ghcr_mirror === 1,
     buildFilePath: p.build_file_path,
+    composeWebService: p.compose_web_service,
     dockerfileContext: p.dockerfile_context,
     containerCommand: validateContainerCommand(JSON.parse(p.container_command_json)),
     dockerRunArgs: validateContainerCommand(JSON.parse(p.docker_run_args_json)),
@@ -1920,6 +1921,11 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       return;
     }
 
+    const existingWorkspace = resolveProjectWorkspacePath(rawSlug);
+    if (existingWorkspace && fs.existsSync(existingWorkspace)) {
+      res.status(409).json({ error: 'فضای کاری با این شناسه از قبل وجود دارد. برای جلوگیری از استفاده یا حذف ناخواسته داده‌ها، شناسه دیگری انتخاب کنید یا ابتدا فضای موجود را ایمن بررسی کنید.' }); return;
+    }
+
     const svcSlugConflict = db.prepare('SELECT id FROM services WHERE slug = ?').get(rawSlug);
     if (svcSlugConflict) {
       res.status(409).json({
@@ -1945,6 +1951,11 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
     const useGhcrMirror = body.useGhcrMirror === true;
     const buildFilePath = String(body.buildFilePath || (buildMode === 'compose' ? 'docker-compose.yml' : 'Dockerfile')).trim();
     const dockerfileContext = String(body.dockerfileContext || '.').trim();
+    const composeWebService = typeof body.composeWebService === 'string' ? body.composeWebService.trim() : '';
+    if (composeWebService && user.role !== 'admin') { res.status(403).json({ error: 'تنها مدیر می‌تواند سرویس وب Compose را تنظیم کند.' }); return; }
+    if (composeWebService && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(composeWebService)) {
+      res.status(400).json({ error: 'نام سرویس وب Compose نامعتبر است.' }); return;
+    }
     const containerPort = Number(body.containerPort || 3000);
     if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
       res.status(400).json({ error: 'شماره پورت کانتینر باید بین ۱ تا ۶۵۵۳۵ باشد.' });
@@ -2042,6 +2053,8 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       now,
       now,
     );
+
+    if (composeWebService) db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(composeWebService, id);
 
     if (privateNet) {
       syncPrimaryNetworkAttachment('project', id, rawSlug, privateNet.id, null);
@@ -2293,6 +2306,13 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       body.useGhcrMirror !== undefined ? (body.useGhcrMirror ? 1 : 0) : existing.use_ghcr_mirror;
     const buildFilePath =
       body.buildFilePath !== undefined ? String(body.buildFilePath).trim() : existing.build_file_path;
+    const composeWebService = body.composeWebService !== undefined ? String(body.composeWebService).trim() : existing.compose_web_service;
+    if (body.composeWebService !== undefined && user.role !== 'admin') {
+      res.status(403).json({ error: 'تنها مدیر می‌تواند سرویس وب Compose را تغییر دهد.' }); return;
+    }
+    if (composeWebService && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(composeWebService)) {
+      res.status(400).json({ error: 'نام سرویس وب Compose نامعتبر است.' }); return;
+    }
     if (body.dockerRunArgs !== undefined && user.role !== 'admin') {
       res.status(403).json({ error: 'تنها مدیر می‌تواند گزینه‌های سفارشی docker run را تغییر دهد.' });
       return;
@@ -2424,6 +2444,8 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       id,
     );
 
+    if (body.composeWebService !== undefined) db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(composeWebService, id);
+
     if (updatedEnvMap) {
       try {
         syncWorkspaceEnvFile(existing.slug, updatedEnvMap, envReplaceMode);
@@ -2501,7 +2523,9 @@ app.delete('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, r
     req.query.removeVolumes === 'true' ||
     req.body?.removeVolumes === true;
 
-  // Tear down full Compose stack (sub-containers, orphan project network, and optionally volumes) BEFORE deleting workspace
+  const removeWorkspace = req.query.removeWorkspace === '1' || req.query.removeWorkspace === 'true' || req.body?.removeWorkspace === true;
+
+  // Stop the stack before any explicitly requested workspace deletion.
   let cleanup = null;
   const dockerUp = await isDockerAvailable();
   if (dockerUp) {
@@ -2519,12 +2543,12 @@ app.delete('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, r
       removeVolumes,
     }).catch(() => null);
   }
-  cleanupProjectWorkspace(existing.slug);
+  if (removeWorkspace) cleanupProjectWorkspace(existing.slug);
 
   db.prepare("DELETE FROM network_attachments WHERE resource_type = 'project' AND resource_id = ?").run(id);
   db.prepare('DELETE FROM projects WHERE id = ?').run(id);
   await syncProjectsToCaddyfile(`حذف مسیر پروژه ${existing.slug}`).catch(() => {});
-  res.json({ ok: true, removeVolumes, cleanup });
+  res.json({ ok: true, removeVolumes, removeWorkspace, cleanup });
 });
 
 app.post('/api/projects/:id/rotate-webhook', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -3521,6 +3545,7 @@ function buildFullBackupPayload(): Record<string, unknown> {
         actionsComposeFile: p.actions_compose_file || '',
         useGhcrMirror: p.use_ghcr_mirror === 1,
         buildFilePath: p.build_file_path,
+        composeWebService: p.compose_web_service,
         dockerfileContext: p.dockerfile_context,
         containerCommand: validateContainerCommand(JSON.parse(p.container_command_json)),
         dockerRunArgs: validateContainerCommand(JSON.parse(p.docker_run_args_json)),
@@ -3958,6 +3983,9 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
 
         if (primaryNetId) {
           syncPrimaryNetworkAttachment('project', id, slug, primaryNetId, null);
+        }
+        if (typeof rawProj.composeWebService === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(rawProj.composeWebService.trim())) {
+          db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(rawProj.composeWebService.trim(), id);
         }
         if (rawProj.containerCommand !== undefined) {
           db.prepare('UPDATE projects SET container_command_json = ? WHERE id = ?')

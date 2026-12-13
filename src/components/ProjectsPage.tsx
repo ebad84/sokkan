@@ -514,6 +514,7 @@ export function ProjectsPage({
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [deleteTargetProject, setDeleteTargetProject] = useState<Project | null>(null);
   const [deleteRemoveVolumes, setDeleteRemoveVolumes] = useState(false);
+  const [deleteRemoveWorkspace, setDeleteRemoveWorkspace] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
   const [actionError, setActionError] = useState('');
   const [deployingId, setDeployingId] = useState<string | null>(null);
@@ -543,6 +544,7 @@ export function ProjectsPage({
   const [actionsComposeFile, setActionsComposeFile] = useState('docker-compose.ghcr.yml');
   const [useGhcrMirror, setUseGhcrMirror] = useState(false);
   const [buildFilePath, setBuildFilePath] = useState('Dockerfile');
+  const [composeWebService, setComposeWebService] = useState('');
   const [containerPort, setContainerPort] = useState(3000);
   const [domain, setDomain] = useState('');
   const [privateNetworkId, setPrivateNetworkId] = useState('');
@@ -583,6 +585,7 @@ export function ProjectsPage({
   const [editPort, setEditPort] = useState(3000);
   const [editContainerCommand, setEditContainerCommand] = useState('[]');
   const [editDockerRunArgs, setEditDockerRunArgs] = useState('[]');
+  const [editComposeWebService, setEditComposeWebService] = useState('');
   const [editBranch, setEditBranch] = useState('main');
   const [editDeployStrategy, setEditDeployStrategy] = useState<'local' | 'github_actions'>('local');
   const [editGhcrImage, setEditGhcrImage] = useState('');
@@ -747,6 +750,7 @@ export function ProjectsPage({
     setSlugTouched(false);
     setBranch('main');
     setBuildMode('dockerfile');
+    setComposeWebService('');
     setDeployStrategy('local');
     setGhcrImage('');
     setActionsComposeFile('docker-compose.ghcr.yml');
@@ -828,6 +832,7 @@ export function ProjectsPage({
             actionsComposeFile,
             useGhcrMirror,
             buildFilePath,
+            ...(buildMode === 'compose' ? { composeWebService } : {}),
             containerPort,
             domain,
             privateNetworkId: privateNetworkId || null,
@@ -881,6 +886,7 @@ export function ProjectsPage({
   const openDeleteModal = (project: Project) => {
     setDeleteTargetProject(project);
     setDeleteRemoveVolumes(false);
+    setDeleteRemoveWorkspace(false);
     setActionError('');
   };
 
@@ -889,12 +895,16 @@ export function ProjectsPage({
     setDeletingProject(true);
     setActionError('');
     try {
-      const qs = deleteRemoveVolumes ? '?removeVolumes=1' : '';
+      const params = new URLSearchParams();
+      if (deleteRemoveVolumes) params.set('removeVolumes', '1');
+      if (deleteRemoveWorkspace) params.set('removeWorkspace', '1');
+      const qs = params.size ? `?${params}` : '';
       await apiFetch(`/api/projects/${encodeURIComponent(deleteTargetProject.id)}${qs}`, {
         method: 'DELETE',
       });
       setDeleteTargetProject(null);
       setDeleteRemoveVolumes(false);
+      setDeleteRemoveWorkspace(false);
       onRefresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'حذف پروژه ناموفق بود');
@@ -1054,6 +1064,7 @@ export function ProjectsPage({
     setEditPort(p.containerPort);
     setEditContainerCommand(JSON.stringify(p.containerCommand ?? []));
     setEditDockerRunArgs(JSON.stringify(p.dockerRunArgs ?? []));
+    setEditComposeWebService(p.composeWebService || '');
     setEditBranch(p.branch);
     setEditDeployStrategy(p.deployStrategy === 'github_actions' ? 'github_actions' : 'local');
     setEditGhcrImage(p.ghcrImage || '');
@@ -1157,6 +1168,7 @@ export function ProjectsPage({
             domain: editDomain,
             containerPort: editPort,
             containerCommand: JSON.parse(editContainerCommand),
+            ...(isAdmin && editingProject.buildMode === 'compose' ? { composeWebService: editComposeWebService } : {}),
             ...(isAdmin ? { dockerRunArgs: JSON.parse(editDockerRunArgs) } : {}),
             branch: editBranch,
             deployStrategy: editDeployStrategy,
@@ -1783,6 +1795,13 @@ export function ProjectsPage({
                     className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-sky-500"
                   />
                 </div>
+                {isAdmin && buildMode === 'compose' && (
+                  <div>
+                    <label className="block text-slate-300 mb-1">نام سرویس وب در Compose</label>
+                    <input dir="ltr" value={composeWebService} onChange={(e) => setComposeWebService(e.target.value)} placeholder="api" className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                    <p className="text-slate-400 mt-1">برای مسیردهی دامنه، در Compose چندسرویسی نام سرویس وب را وارد کنید؛ فقط همان سرویس به شبکه Caddy وصل می‌شود.</p>
+                  </div>
+                )}
                 <div>
                   <label className="block text-slate-300 mb-1">پورت داخلی سرویس (درون کانتینر)</label>
                   <input
@@ -2080,6 +2099,14 @@ export function ProjectsPage({
                   />
                 </div>
               </div>
+
+              {isAdmin && editingProject.buildMode === 'compose' && (
+                <div>
+                  <label className="block text-slate-300 mb-1">نام سرویس وب در Compose</label>
+                  <input dir="ltr" value={editComposeWebService} onChange={(e) => setEditComposeWebService(e.target.value)} placeholder="api" className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                  <p className="text-slate-400 mt-1">برای دامنه، سرویس وب Compose را انتخاب کنید؛ تغییر پس از استقرار مجدد اعمال می‌شود.</p>
+                </div>
+              )}
 
               {editingProject.buildMode === 'dockerfile' && (
                 <div>
@@ -2447,7 +2474,7 @@ export function ProjectsPage({
                 (<span className="font-mono text-sky-300">{deleteTargetProject.slug}</span>) مطمئن هستید؟
               </p>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                تمام کانتینرهای پروژه (از جمله کانتینرهای فرعی Compose مانند دیتابیس و API)، شبکه داخلی پروژه، مسیر Caddy و پوشه فضای کاری حذف خواهند شد.
+                کانتینرهای پروژه، شبکه داخلی و مسیر Caddy حذف می‌شوند. فضای کاری و فایل‌های داخل آن به‌طور پیش‌فرض حفظ می‌شوند و ممکن است حاوی داده یا اطلاعات محرمانه باشند.
               </p>
 
               <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#0B0F17] border border-[#1F2937] hover:border-red-500/40 cursor-pointer">
@@ -2466,6 +2493,13 @@ export function ProjectsPage({
                     در صورت فعال بودن، تمام والیوم‌های داکر متعلق به این پروژه (مانند دیتای Postgres و فایل‌های آپلود) برای همیشه پاک می‌شوند و در نصب مجدد، دیتای قبلی برنمی‌گردد.
                   </span>
                 </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#0B0F17] border border-[#1F2937] cursor-pointer">
+                <input type="checkbox" checked={deleteRemoveWorkspace} disabled={deletingProject}
+                  onChange={(e) => setDeleteRemoveWorkspace(e.target.checked)} className="accent-red-500 mt-0.5" />
+                <span className="space-y-1"><span className="block font-medium text-red-300">حذف دائمی فضای کاری و تمام فایل‌های آن</span>
+                  <span className="block text-[11px] text-slate-400">فایل دیتابیس bind-mounted و اطلاعات دیگر داخل این پوشه هم پاک می‌شود؛ قبل از انتخاب بکاپ بگیرید.</span></span>
               </label>
 
               {deleteRemoveVolumes && (

@@ -1532,20 +1532,8 @@ export async function pruneDockerUnused(options?: {
       warnings.push(`خطا در پاک‌سازی کش بیلد: ${msg}`);
     }
 
-    // Step 4: Clean orphan workspace directories left behind by previously deleted projects
-    if (options?.workspacesDir) {
-      onStep?.('workspaces', 'پاک‌سازی فضاهای کاری یتیم پروژه‌های حذف‌شده...');
-      try {
-        const ws = cleanupOrphanWorkspaces(
-          options.workspacesDir,
-          options.activeProjectSlugs ?? [],
-        );
-        workspacesRec = { text: ws.text, bytes: ws.bytes, deleted: ws.deletedCount };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        warnings.push(`خطا در پاک‌سازی فضاهای کاری یتیم: ${msg}`);
-      }
-    }
+    // Retain orphan workspaces: they may contain application data or credentials.
+    // Their deletion requires an explicit, separate user action.
 
     if (stepErrors.length === 3) {
       throw new Error(`پاک‌سازی فضای داکر با خطا مواجه شد: ${stepErrors.join(' | ')}`);

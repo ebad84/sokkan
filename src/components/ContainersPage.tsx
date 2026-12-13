@@ -60,7 +60,6 @@ const STANDARD_PRUNE_STEPS: Array<{ id: PruneStepId; label: string }> = [
   { id: 'containers', label: 'کانتینرهای متوقف' },
   { id: 'images', label: 'ایمیج‌های بلااستفاده' },
   { id: 'buildCache', label: 'کش بیلد' },
-  { id: 'workspaces', label: 'فضاهای کاری یتیم' },
   { id: 'refresh', label: 'آزادسازی و آمار' },
 ];
 
@@ -416,7 +415,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                 </button>
                 {orphanWorkspacesCount > 0 && (
                   <span className="text-[11px] font-normal px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/25 text-amber-300">
-                    {orphanWorkspacesCount} پوشه کاری یتیم قابل پاک‌سازی
+                    {orphanWorkspacesCount} پوشه کاری بدون پروژه (برای حفاظت داده حفظ می‌شود)
                   </span>
                 )}
               </div>
@@ -484,7 +483,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                 </p>
               ) : (
                 <p className="text-xs text-slate-400">
-                  پاک‌سازی کانتینرهای متوقف‌شده، تمام ایمیج‌های بلااستفاده، کش بیلد و فضاهای کاری یتیم (کانتینرهای فعال و والیوم‌ها دست‌نخورده می‌مانند).
+                  پاک‌سازی کانتینرهای متوقف‌شده، ایمیج‌های بلااستفاده و کش بیلد؛ فضاهای کاری و والیوم‌ها حفظ می‌شوند.
                 </p>
               )}
             </div>
