@@ -239,7 +239,7 @@ DATA_DIR=/app/data
 WORKSPACES_DIR=/app/data/workspaces
 DOCKER_NETWORK=${DOCKER_NET}
 CADDYFILE_PATH=/etc/caddy/Caddyfile
-CADDY_ADMIN_URL=http://caddy:2019
+CADDY_ADMIN_URL=
 CADDY_CONTAINER_NAME=caddy
 BESZEL_KEY=
 GHCR_MIRROR=${GHCR_MIRROR_VAL}
@@ -280,7 +280,7 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
     if [ -n "$CADDY_EMAIL" ]; then
       printf '  email %s\n' "$CADDY_EMAIL"
     fi
-    printf '  admin 0.0.0.0:2019\n'
+    printf '  admin 127.0.0.1:2019\n'
     printf '}\n\n'
 
     printf '%s {\n' "$PANEL_FQDN"

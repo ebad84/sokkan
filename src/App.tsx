@@ -187,9 +187,11 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ currentPassword, newPassword }),
       });
-      setPwdSuccess('رمز عبور شما با موفقیت تغییر یافت.');
       setCurrentPassword('');
       setNewPassword('');
+      setAuthToken(null);
+      setActiveTab('overview');
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));
     } catch (err) {
       setPwdError(err instanceof Error ? err.message : 'تغییر رمز عبور ناموفق بود');
     } finally {

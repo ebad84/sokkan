@@ -1,3 +1,4 @@
+import { validateContainerCommand } from './server/containerCommand.ts';
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
@@ -413,6 +414,8 @@ function serializeProject(p: ProjectRow) {
     useGhcrMirror: p.use_ghcr_mirror === 1,
     buildFilePath: p.build_file_path,
     dockerfileContext: p.dockerfile_context,
+    containerCommand: validateContainerCommand(JSON.parse(p.container_command_json)),
+    dockerRunArgs: validateContainerCommand(JSON.parse(p.docker_run_args_json)),
     containerPort: p.container_port,
     domain: p.domain,
     caddyEnabled: p.caddy_enabled === 1,
@@ -560,6 +563,14 @@ function getAuthState() {
   };
 }
 
+function sessionVersion(userId: string): number {
+  return Number(getSetting(`session_version:${userId}`) || '0');
+}
+
+function revokeUserSessions(userId: string): void {
+  setSetting(`session_version:${userId}`, String(sessionVersion(userId) + 1));
+}
+
 function resolveSessionUser(token: string): AuthUser | null {
   const payload = verifySessionToken(token);
   if (!payload) return null;
@@ -567,6 +578,7 @@ function resolveSessionUser(token: string): AuthUser | null {
   const envPasscode = process.env.PANEL_ADMIN_PASSCODE?.trim() ?? '';
   const targetUserId = payload.userId || (payload.role === 'admin' ? 'usr_admin' : '');
   if (!targetUserId) return null;
+  if ((payload.sessionVersion ?? 0) !== sessionVersion(targetUserId)) return null;
 
   if (envPasscode.length > 0 && targetUserId === 'usr_admin') {
     return {
@@ -740,6 +752,7 @@ app.post('/api/auth/setup', (req, res) => {
   };
   const token = signSessionToken({
     userId: user.id,
+    sessionVersion: sessionVersion(user.id),
     username: user.username,
     role: user.role,
     exp,
@@ -822,6 +835,7 @@ app.post('/api/auth/login', (req, res) => {
   const exp = Date.now() + SESSION_TTL_MS;
   const token = signSessionToken({
     userId: authenticatedUser.id,
+    sessionVersion: sessionVersion(authenticatedUser.id),
     username: authenticatedUser.username,
     role: authenticatedUser.role,
     exp,
@@ -831,6 +845,9 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 app.post('/api/auth/logout', (req, res) => {
+  const { token } = extractPanelToken(req);
+  const user = token ? resolveSessionUser(token) : null;
+  if (user) revokeUserSessions(user.id);
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
@@ -872,6 +889,8 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
       'admin_password_hash',
     );
   }
+  revokeUserSessions(user.id);
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -1007,6 +1026,9 @@ app.patch('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedReques
     'UPDATE users SET display_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ? WHERE id = ?',
   ).run(nextDisplayName, nextRole, nextActive, nextHash, now, id);
 
+  if (nextHash !== existing.password_hash || nextRole !== existing.role || nextActive !== existing.is_active) {
+    revokeUserSessions(id);
+  }
   if (id === 'usr_admin' && nextHash !== existing.password_hash) {
     setSetting('admin_password_hash', nextHash);
   }
@@ -1515,7 +1537,7 @@ app.post('/api/networks/:id/inject-env', requireAuth, async (req: AuthenticatedR
 
     let deploymentId: string | undefined;
     if (redeploy) {
-      const dep = await triggerDeployment(targetProject.id, 'manual');
+      const dep = await triggerDeployment(targetProject.id, 'manual', req.authUser!.role === 'admin' ? req.authUser!.id : '');
       deploymentId = dep.id;
     }
 
@@ -1806,7 +1828,7 @@ app.post('/api/github/app/sync', requireAuth, requireAdmin, async (_req: Authent
   }
 });
 
-app.get('/api/github/app/repos', requireAuth, async (_req: AuthenticatedRequest, res) => {
+app.get('/api/github/app/repos', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res) => {
   try {
     const repos = await listGitHubAppRepositories();
     res.json({ repos });
@@ -1817,7 +1839,7 @@ app.get('/api/github/app/repos', requireAuth, async (_req: AuthenticatedRequest,
   }
 });
 
-app.get('/api/github/app/branches', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.get('/api/github/app/branches', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
   try {
     const owner = typeof req.query.owner === 'string' ? req.query.owner.trim() : '';
     const repo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
@@ -1837,14 +1859,14 @@ app.delete('/api/github/app', requireAuth, requireAdmin, (_req: AuthenticatedReq
 });
 
 // GitHub Repository Inspector
-app.post('/api/github/inspect', requireAuth, async (req, res) => {
+app.post('/api/github/inspect', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const repoUrl = typeof req.body?.repoUrl === 'string' ? req.body.repoUrl : '';
     const branch = typeof req.body?.branch === 'string' ? req.body.branch : undefined;
     const explicitToken = typeof req.body?.githubToken === 'string' ? req.body.githubToken.trim() : '';
     const installationId = Number(req.body?.installationId || 0) || undefined;
     const { owner } = parseGitHubRepoUrl(repoUrl);
-    const resolved = await resolveGitHubTokenForRepo(owner, explicitToken, installationId);
+    const resolved = await resolveGitHubTokenForRepo(owner, explicitToken, installationId, req.authUser!.role === 'admin');
     const result = await inspectGitHubRepo(repoUrl, branch, resolved.token || undefined);
     res.json({ ...result, authSource: resolved.source, installationId: resolved.installationId });
   } catch (err) {
@@ -1892,6 +1914,10 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
 
     const branch = validateBranchName(String(body.branch || 'main'));
     const buildMode = body.buildMode === 'compose' ? 'compose' : 'dockerfile';
+    if (buildMode === 'compose' && user.role !== 'admin') {
+      res.status(403).json({ error: 'استقرار Compose تنها برای مدیران مجاز است.' });
+      return;
+    }
     const deployStrategy = body.deployStrategy === 'github_actions' ? 'github_actions' : 'local';
     const ghcrImage = typeof body.ghcrImage === 'string' ? body.ghcrImage.trim() : '';
     if (ghcrImage && (!/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/.test(ghcrImage) || ghcrImage.includes('..'))) {
@@ -2066,6 +2092,7 @@ app.get('/api/projects/:id/env', requireAuth, async (req: AuthenticatedRequest, 
         owner,
         manualPat,
         existing.github_installation_id || undefined,
+        user.role === 'admin',
       );
       const repoEnv = await fetchGitHubRepoEnvEntries(
         existing.repo_url,
@@ -2189,7 +2216,7 @@ app.patch('/api/projects/:id/env', requireAuth, async (req: AuthenticatedRequest
 
     let deployment: DeploymentRow | undefined;
     if (body.redeploy === true) {
-      deployment = await triggerDeployment(id, 'manual');
+      deployment = await triggerDeployment(id, 'manual', req.authUser!.role === 'admin' ? req.authUser!.id : '');
     }
 
     const updated = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as ProjectRow;
@@ -2228,6 +2255,10 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       body.buildMode === 'compose' || body.buildMode === 'dockerfile'
         ? body.buildMode
         : existing.build_mode;
+    if (buildMode === 'compose' && user.role !== 'admin') {
+      res.status(403).json({ error: 'استقرار Compose تنها برای مدیران مجاز است.' });
+      return;
+    }
     const deployStrategy =
       body.deployStrategy === 'github_actions' || body.deployStrategy === 'local'
         ? body.deployStrategy
@@ -2246,6 +2277,16 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       body.useGhcrMirror !== undefined ? (body.useGhcrMirror ? 1 : 0) : existing.use_ghcr_mirror;
     const buildFilePath =
       body.buildFilePath !== undefined ? String(body.buildFilePath).trim() : existing.build_file_path;
+    if (body.dockerRunArgs !== undefined && user.role !== 'admin') {
+      res.status(403).json({ error: 'تنها مدیر می‌تواند گزینه‌های سفارشی docker run را تغییر دهد.' });
+      return;
+    }
+    const dockerRunArgs = body.dockerRunArgs !== undefined
+      ? validateContainerCommand(body.dockerRunArgs)
+      : validateContainerCommand(JSON.parse(existing.docker_run_args_json));
+    const containerCommand = body.containerCommand !== undefined
+      ? validateContainerCommand(body.containerCommand)
+      : validateContainerCommand(JSON.parse(existing.container_command_json));
     const containerPort =
       body.containerPort !== undefined ? Number(body.containerPort) : existing.container_port;
     if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
@@ -2337,7 +2378,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
     db.prepare(
       `UPDATE projects SET
         name = ?, branch = ?, build_mode = ?, deploy_strategy = ?, ghcr_image = ?, actions_compose_file = ?, use_ghcr_mirror = ?,
-        build_file_path = ?, container_port = ?,
+        build_file_path = ?, container_command_json = ?, docker_run_args_json = ?, container_port = ?,
         domain = ?, caddy_enabled = ?, caddy_extra_directives = ?, auto_deploy_webhook = ?,
         polling_interval_sec = ?, github_token_enc = ?, webhook_secret_enc = ?, env_vars_enc = ?,
         private_network_id = ?, updated_at = ?
@@ -2351,6 +2392,8 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       actionsComposeFile,
       useGhcrMirror,
       buildFilePath,
+      JSON.stringify(containerCommand),
+      JSON.stringify(dockerRunArgs),
       containerPort,
       domain,
       caddyEnabled,
@@ -2500,7 +2543,7 @@ app.post('/api/projects/:id/deploy', requireAuth, async (req: AuthenticatedReque
       res.status(403).json({ error: 'شما مجوز اجرای دیپلوی برای این پروژه را ندارید.' });
       return;
     }
-    const dep = await triggerDeployment(id, 'manual');
+    const dep = await triggerDeployment(id, 'manual', req.authUser!.role === 'admin' ? req.authUser!.id : '');
     res.status(202).json(dep);
   } catch (err) {
     res.status(400).json({
@@ -2655,7 +2698,8 @@ app.get('/api/containers', requireAuth, async (req: AuthenticatedRequest, res) =
   }
   try {
     const user = req.authUser!;
-    const allContainers = await listDockerContainers();
+    const adoptedIds = new Set((db.prepare('SELECT container_id FROM adopted_containers').all() as Array<{ container_id: string }>).map(row => row.container_id));
+    const allContainers = (await listDockerContainers()).map(c => ({ ...c, adopted: adoptedIds.has(c.id) }));
     const containers =
       user.role === 'admin'
         ? allContainers
@@ -2675,6 +2719,27 @@ async function assertContainerAccess(user: AuthUser, containerId: string): Promi
   if (!target) return false;
   return canAccessContainer(user, target.name, target.ownerUserId);
 }
+
+// Registration is deliberately non-destructive: it never creates, replaces,
+// reconfigures, connects or removes the Docker container.
+app.post('/api/containers/:id/adopt', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const requested = String(req.params.id || '');
+    const target = (await listDockerContainers()).find(c => c.id === requested || c.shortId === requested || c.name === requested);
+    if (!target) { res.status(404).json({ error: 'کانتینر پیدا نشد.' }); return; }
+    if (target.managedByPanel) { res.status(409).json({ error: 'این کانتینر از قبل توسط سکان مدیریت می‌شود.' }); return; }
+    db.prepare('INSERT INTO adopted_containers(container_id, name, created_at) VALUES (?, ?, ?) ON CONFLICT(container_id) DO UPDATE SET name = excluded.name').run(target.id, target.name, new Date().toISOString());
+    res.json({ ok: true, id: target.id, name: target.name });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'ثبت کانتینر ناموفق بود.' });
+  }
+});
+
+app.delete('/api/containers/:id/adopt', requireAuth, requireAdmin, (req, res) => {
+  const id = String(req.params.id || '');
+  db.prepare('DELETE FROM adopted_containers WHERE container_id = ?').run(id);
+  res.json({ ok: true });
+});
 
 app.post('/api/containers/:id/:action', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
@@ -3440,6 +3505,8 @@ function buildFullBackupPayload(): Record<string, unknown> {
         useGhcrMirror: p.use_ghcr_mirror === 1,
         buildFilePath: p.build_file_path,
         dockerfileContext: p.dockerfile_context,
+        containerCommand: validateContainerCommand(JSON.parse(p.container_command_json)),
+        dockerRunArgs: validateContainerCommand(JSON.parse(p.docker_run_args_json)),
         containerPort: p.container_port,
         domain: p.domain,
         caddyEnabled: p.caddy_enabled === 1,
@@ -3868,6 +3935,16 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         if (primaryNetId) {
           syncPrimaryNetworkAttachment('project', id, slug, primaryNetId, null);
         }
+        if (rawProj.containerCommand !== undefined) {
+          db.prepare('UPDATE projects SET container_command_json = ? WHERE id = ?')
+            .run(JSON.stringify(validateContainerCommand(rawProj.containerCommand)), id);
+        }
+
+        if (rawProj.dockerRunArgs !== undefined) {
+          db.prepare('UPDATE projects SET docker_run_args_json = ? WHERE id = ?')
+            .run(JSON.stringify(validateContainerCommand(rawProj.dockerRunArgs)), id);
+        }
+
         counts.projects += 1;
       }
 
@@ -4032,6 +4109,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
       const exp = Date.now() + SESSION_TTL_MS;
       refreshedToken = signSessionToken({
         userId: refreshedUser.id,
+        sessionVersion: sessionVersion(refreshedUser.id),
         username: refreshedUser.username,
         role: refreshedUser.role,
         exp,

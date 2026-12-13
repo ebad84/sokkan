@@ -25,6 +25,8 @@ import {
   validateBranchName,
 } from './github.ts';
 import { resolveGitHubTokenForRepo } from './githubApp.ts';
+import { validateContainerCommand } from './containerCommand.ts';
+import { projectResourceArgs } from './resourceLimits.ts';
 
 export interface DeployProgressEvent {
   current_step: string;
@@ -35,6 +37,7 @@ export interface DeployProgressEvent {
 
 export const deployLogBus = new EventEmitter();
 const activeBuilds = new Set<string>();
+let queueRunning = false;
 const progressState = new Map<
   string,
   { step: string; label: string; percent: number; lastLine: string; lastFlushMs: number }
@@ -278,6 +281,8 @@ function runCommandSafe(
     const child = spawn(cmd, args, {
       cwd,
       shell: false,
+      // Stop commands that would otherwise occupy a deployment slot indefinitely.
+      signal: AbortSignal.timeout(30 * 60 * 1000),
       env: {
         ...process.env,
         DOCKER_BUILDKIT: '1',
@@ -363,6 +368,7 @@ function parseEnvVarsJson(raw: string): Record<string, string> {
 export async function triggerDeployment(
   projectId: string,
   triggerType: 'manual' | 'webhook' | 'polling',
+  requestedByAdminId = '',
 ): Promise<DeploymentRow> {
   const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as
     | ProjectRow
@@ -371,20 +377,29 @@ export async function triggerDeployment(
     throw new Error('پروژه پیدا نشد.');
   }
 
-  if (activeBuilds.has(project.id)) {
+  if (activeBuilds.has(project.id) || db.prepare("SELECT 1 FROM deployments WHERE project_id = ? AND status = 'building'").get(project.id)) {
     throw new Error('یک فرآیند بیلد و دیپلوی برای این پروژه هم‌اکنون در حال اجرا است.');
   }
 
+  const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
+  if ((project.build_mode === 'compose' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
+    throw new Error('استقرار Compose یا گزینه‌های سفارشی Docker نیازمند مدیر فعال است.');
+  }
+  // Acquire before any await: simultaneous webhooks must not race.
+  activeBuilds.add(project.id);
+  try {
   const dockerUp = await isDockerAvailable();
   const gitUp = await isGitAvailable();
-  const executionMode = dockerUp && gitUp ? 'vps' : 'sandbox';
+  if (!dockerUp || !gitUp) throw new Error('دیپلوی واقعی نیازمند دسترسی به Docker و Git است.');
+  const executionMode = 'vps' as const;
 
   const deploymentId = `dep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const now = new Date().toISOString();
 
+  db.transaction(() => {
   db.prepare(
-    `INSERT INTO deployments (id, project_id, trigger_type, status, commit_sha, commit_message, logs, started_at, execution_mode, current_step, current_step_label, progress_percent, last_log_line)
-     VALUES (?, ?, ?, 'building', ?, ?, '', ?, ?, 'git', 'شروع پایپ‌لاین دیپلوی...', 5, '')`,
+    `INSERT INTO deployments (id, project_id, trigger_type, status, commit_sha, commit_message, logs, started_at, execution_mode, current_step, current_step_label, progress_percent, last_log_line, requested_by_admin_id)
+     VALUES (?, ?, ?, 'building', ?, ?, '', ?, ?, 'queued', 'در صف استقرار', 0, '', ?)`,
   ).run(
     deploymentId,
     project.id,
@@ -393,6 +408,7 @@ export async function triggerDeployment(
     project.last_commit_msg || '',
     now,
     executionMode,
+    requestedByAdminId,
   );
 
   db.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?').run(
@@ -400,28 +416,80 @@ export async function triggerDeployment(
     now,
     project.id,
   );
+  })();
 
-  activeBuilds.add(project.id);
-
-  // Execute pipeline asynchronously so API responds immediately with deploymentId
-  void executePipeline(project, deploymentId, executionMode).finally(() => {
-    activeBuilds.delete(project.id);
-    progressState.delete(deploymentId);
-  });
-
+  // A single in-process worker drains the persisted SQLite queue; no extra service.
+  activeBuilds.delete(project.id);
+  void pumpDeployQueue();
   return db.prepare('SELECT * FROM deployments WHERE id = ?').get(deploymentId) as DeploymentRow;
+  } catch (err) {
+    activeBuilds.delete(project.id);
+    throw err;
+  }
+}
+
+async function pumpDeployQueue(): Promise<void> {
+  if (queueRunning) return;
+  queueRunning = true;
+  try {
+    for (;;) {
+      const job = db.prepare(`SELECT id, project_id, requested_by_admin_id FROM deployments
+        WHERE status = 'building' AND current_step = 'queued' ORDER BY started_at, rowid LIMIT 1`).get() as
+        | { id: string; project_id: string; requested_by_admin_id: string } | undefined;
+      if (!job) break;
+      const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(job.project_id) as ProjectRow | undefined;
+      if (!project) {
+        db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed' WHERE id = ?")
+          .run(new Date().toISOString(), job.id);
+        continue;
+      }
+      // Re-check authorization at execution, including queued jobs surviving restarts.
+      const admin = job.requested_by_admin_id && db.prepare("SELECT 1 FROM users WHERE id = ? AND role = 'admin' AND is_active = 1").get(job.requested_by_admin_id);
+      const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
+      if ((project.build_mode === 'compose' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !admin && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
+        const message = 'دسترسی لازم برای استقرار Compose دیگر معتبر نیست.';
+        db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
+          .run(new Date().toISOString(), message, message, job.id);
+        db.prepare("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?").run(new Date().toISOString(), project.id);
+        deployLogBus.emit(`done:${job.id}`, 'failed');
+        continue;
+      }
+      activeBuilds.add(project.id);
+      try {
+        // Claim before awaiting: recovery marks interrupted work failed, not queued.
+        setDeployProgress(job.id, 'git', 'شروع پایپ‌لاین دیپلوی...', 5);
+        await executePipeline(project, job.id, 'vps', Boolean(admin));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'خطای ناشناخته';
+        db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
+          .run(new Date().toISOString(), 'خطای استقرار', message, job.id);
+        db.prepare("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?").run(new Date().toISOString(), project.id);
+        deployLogBus.emit(`done:${job.id}`, 'failed');
+      } finally {
+        activeBuilds.delete(project.id);
+        progressState.delete(job.id);
+      }
+    }
+  } finally {
+    queueRunning = false;
+  }
 }
 
 async function executePipeline(
   project: ProjectRow,
   deploymentId: string,
   executionMode: 'vps' | 'sandbox',
+  adminInitiated: boolean,
 ): Promise<void> {
   const manualPat = decryptSecret(project.github_token_enc);
   let token = manualPat;
   const envMap = parseEnvVarsJson(decryptSecret(project.env_vars_enc));
 
   try {
+    // Validate limits before touching an existing container.
+    const resourceArgs = project.build_mode === 'dockerfile' ? projectResourceArgs() : [];
+    const containerCommand = validateContainerCommand(JSON.parse(project.container_command_json));
+    const dockerRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
     setDeployProgress(deploymentId, 'git', 'بررسی اتصال و آخرین کامیت گیتهاب...', 8);
     appendDeployLog(deploymentId, `شروع پایپ‌لاین برای «${project.name}» (${project.slug})`);
     const { owner, repo, canonicalUrl } = parseGitHubRepoUrl(project.repo_url);
@@ -429,6 +497,7 @@ async function executePipeline(
       owner,
       manualPat,
       project.github_installation_id || undefined,
+      adminInitiated || (db.prepare('SELECT role FROM users WHERE id = ? AND is_active = 1').get(project.owner_user_id) as { role: string } | undefined)?.role === 'admin',
     );
     token = resolvedAuth.token;
     const ghcrUsername = resolvedAuth.username || owner;
@@ -832,7 +901,7 @@ async function executePipeline(
         if (fs.existsSync(path.join(workspaceDir, '.env'))) {
           runArgs.push('--env-file', path.join(workspaceDir, '.env'));
         }
-        runArgs.push(imageToRun);
+        runArgs.push(...resourceArgs, ...dockerRunArgs, imageToRun, ...containerCommand);
 
         const runCode = await runCommandSafe('docker', runArgs, workspaceDir, deploymentId);
         if (runCode !== 0) {
@@ -919,7 +988,7 @@ async function executePipeline(
       if (fs.existsSync(path.join(workspaceDir, '.env'))) {
         runArgs.push('--env-file', path.join(workspaceDir, '.env'));
       }
-      runArgs.push(imageTag);
+      runArgs.push(...resourceArgs, ...dockerRunArgs, imageTag, ...containerCommand);
 
       const runCode = await runCommandSafe('docker', runArgs, workspaceDir, deploymentId);
       if (runCode !== 0) {
@@ -1005,6 +1074,7 @@ export async function runPollingCycle(): Promise<void> {
         owner,
         manualPat,
         project.github_installation_id || undefined,
+        (db.prepare('SELECT role FROM users WHERE id = ? AND is_active = 1').get(project.owner_user_id) as { role: string } | undefined)?.role === 'admin',
       );
       const latest = await fetchLatestGitHubCommit(
         project.repo_url,
@@ -1064,6 +1134,7 @@ export function syncWorkspaceEnvFile(
 export function startBackgroundSchedulers(): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
+  void pumpDeployQueue();
 
   // Poll GitHub repos every 30s (checks per-project polling_interval_sec)
   setInterval(() => {

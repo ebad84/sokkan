@@ -106,7 +106,7 @@ DATA_DIR=/app/data
 WORKSPACES_DIR=/app/data/workspaces
 DOCKER_NETWORK=\${DOCKER_NET}
 CADDYFILE_PATH=/etc/caddy/Caddyfile
-CADDY_ADMIN_URL=http://caddy:2019
+CADDY_ADMIN_URL=
 CADDY_CONTAINER_NAME=caddy
 GHCR_MIRROR=\${GHCR_MIRROR_VAL}
 EOF
@@ -116,7 +116,7 @@ fi
 if [ ! -f "\${INSTALL_DIR}/caddy/Caddyfile" ]; then
   BASIC_AUTH_HASH="\$(sudo docker run --rm caddy:2 caddy hash-password --plaintext "\${BASIC_AUTH_PASS}")"
   {
-    printf '{\\n  email %s\\n  admin 0.0.0.0:2019\\n}\\n\\n' "\${CADDY_EMAIL}"
+    printf '{\\n  email %s\\n  admin 127.0.0.1:2019\\n}\\n\\n' "\${CADDY_EMAIL}"
     printf '%s {\\n  encode zstd gzip\\n\\n' "\${PANEL_DOMAIN}"
     printf '  handle /api/webhooks/* {\\n    reverse_proxy sokkan-panel:%s\\n  }\\n\\n' "\${PANEL_PORT}"
     printf '  handle {\\n    basic_auth {\\n      %s %s\\n    }\\n' "\${BASIC_AUTH_USER}" "\${BASIC_AUTH_HASH}"

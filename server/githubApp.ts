@@ -540,6 +540,7 @@ export async function resolveGitHubTokenForRepo(
   owner: string,
   explicitPat?: string,
   preferredInstallationId?: number,
+  allowSharedApp = true,
 ): Promise<{
   token: string;
   source: 'pat' | 'github_app' | 'none';
@@ -556,6 +557,9 @@ export async function resolveGitHubTokenForRepo(
     };
   }
 
+  if (!allowSharedApp) {
+    return { token: '', source: 'none', username: owner, installationId: 0 };
+  }
   const status = getGitHubAppPublicStatus();
   if (!status.connected || status.installations.length === 0) {
     return { token: '', source: 'none', username: owner, installationId: 0 };

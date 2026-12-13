@@ -841,6 +841,7 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                         <div className="text-[11px] text-slate-400 mt-0.5">
                           <span className="font-mono">{c.shortId}</span>
                           {c.managedByPanel && ' · مدیریت‌شده توسط سکان'}
+                          {c.adopted && ' · ثبت‌شده از Docker'}
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-300 max-w-[200px] truncate">
@@ -886,6 +887,23 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
                       </td>
                       <td className="py-3 px-4">
                         <div className="flex items-center justify-end gap-1.5">
+                          {isAdmin && !c.managedByPanel && (
+                            <button
+                              type="button"
+                              disabled={busyId === c.id}
+                              title={c.adopted ? 'حذف ثبت؛ خود کانتینر حذف نمی‌شود' : 'ثبت کانتینر موجود بدون ایجاد پروژه یا تغییر Docker'}
+                              className="px-2 py-1 rounded-lg border border-sky-800 text-sky-300 hover:bg-sky-950 disabled:opacity-50"
+                              onClick={async () => {
+                                setBusyId(c.id);
+                                try {
+                                  await apiFetch(`/api/containers/${encodeURIComponent(c.id)}/adopt`, { method: c.adopted ? 'DELETE' : 'POST' });
+                                  await loadContainers(false);
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : 'ثبت کانتینر ناموفق بود');
+                                } finally { setBusyId(null); }
+                              }}
+                            >{c.adopted ? 'لغو ثبت' : 'ثبت کانتینر'}</button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleFetchLogs(c)}

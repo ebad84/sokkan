@@ -110,6 +110,13 @@ db.exec(`
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
   );
 
+  -- External containers are registered without taking ownership of their lifecycle.
+  CREATE TABLE IF NOT EXISTS adopted_containers (
+    container_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS caddy_snapshots (
     id TEXT PRIMARY KEY,
     content TEXT NOT NULL,
@@ -179,6 +186,8 @@ ensureColumn('projects', 'deploy_strategy', "deploy_strategy TEXT NOT NULL DEFAU
 ensureColumn('projects', 'ghcr_image', "ghcr_image TEXT NOT NULL DEFAULT ''");
 ensureColumn('projects', 'actions_compose_file', "actions_compose_file TEXT NOT NULL DEFAULT ''");
 ensureColumn('projects', 'use_ghcr_mirror', 'use_ghcr_mirror INTEGER NOT NULL DEFAULT 0');
+ensureColumn('projects', 'docker_run_args_json', "docker_run_args_json TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('projects', 'container_command_json', "container_command_json TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('projects', 'github_installation_id', 'github_installation_id INTEGER NOT NULL DEFAULT 0');
 ensureColumn('services', 'owner_user_id', "owner_user_id TEXT NOT NULL DEFAULT 'usr_admin'");
 ensureColumn('services', 'private_network_id', 'private_network_id TEXT');
@@ -186,10 +195,11 @@ ensureColumn('deployments', 'current_step', "current_step TEXT NOT NULL DEFAULT 
 ensureColumn('deployments', 'current_step_label', "current_step_label TEXT NOT NULL DEFAULT ''");
 ensureColumn('deployments', 'progress_percent', 'progress_percent INTEGER NOT NULL DEFAULT 0');
 ensureColumn('deployments', 'last_log_line', "last_log_line TEXT NOT NULL DEFAULT ''");
+ensureColumn('deployments', 'requested_by_admin_id', "requested_by_admin_id TEXT NOT NULL DEFAULT ''");
 
 export const DEFAULT_CADDYFILE = `{
   email admin@example.com
-  admin 0.0.0.0:2019
+  admin 127.0.0.1:2019
 }
 
 # BEGIN MANAGED ROUTES
@@ -242,10 +252,12 @@ export function recoverStaleBuilds(): void {
   db.prepare(
     `UPDATE deployments
      SET status = 'failed', finished_at = COALESCE(finished_at, ?), logs = logs || ?
-     WHERE status = 'building'`,
+     WHERE status = 'building' AND current_step != 'queued'`,
   ).run(now, note);
   db.prepare(
-    `UPDATE projects SET status = 'error', updated_at = ? WHERE status = 'building'`,
+    `UPDATE projects SET status = 'error', updated_at = ? WHERE status = 'building'
+     AND NOT EXISTS (SELECT 1 FROM deployments d WHERE d.project_id = projects.id
+                     AND d.status = 'building' AND d.current_step = 'queued')`,
   ).run(now);
 }
 
@@ -317,6 +329,8 @@ export interface ProjectRow {
   build_mode: string;
   build_file_path: string;
   dockerfile_context: string;
+  container_command_json: string;
+  docker_run_args_json: string;
   container_port: number;
   domain: string;
   caddy_enabled: number;

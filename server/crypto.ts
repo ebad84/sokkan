@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
 
+if (process.env.NODE_ENV === 'production') {
+  const session = process.env.SESSION_SECRET?.trim() || '';
+  const data = process.env.DATA_ENCRYPTION_KEY?.trim() || session;
+  if (session.length < 16 || data.length < 16) {
+    throw new Error('Production requires a persistent SESSION_SECRET and a persistent data key (at least 16 characters).');
+  }
+}
+
 const EPHEMERAL_SESSION_KEY = crypto.randomBytes(32);
 const EPHEMERAL_DATA_KEY = crypto.randomBytes(32);
 
@@ -46,6 +54,7 @@ export function verifyPlainPasscode(input: string, envPasscode: string): boolean
 }
 
 export interface SessionPayload {
+  sessionVersion?: number;
   userId?: string;
   username?: string;
   role: string;

@@ -220,6 +220,8 @@ export interface Project {
   useGhcrMirror?: boolean;
   buildFilePath: string;
   dockerfileContext: string;
+  containerCommand: string[];
+  dockerRunArgs: string[];
   containerPort: number;
   domain: string;
   caddyEnabled: boolean;
@@ -337,6 +339,7 @@ export interface DockerContainer {
   ports: string[];
   networks: string[];
   managedByPanel: boolean;
+  adopted?: boolean;
   ownerUserId?: string;
 }
 

@@ -549,6 +549,8 @@ export function ProjectsPage({
   // Edit project modal state
   const [editDomain, setEditDomain] = useState('');
   const [editPort, setEditPort] = useState(3000);
+  const [editContainerCommand, setEditContainerCommand] = useState('[]');
+  const [editDockerRunArgs, setEditDockerRunArgs] = useState('[]');
   const [editBranch, setEditBranch] = useState('main');
   const [editDeployStrategy, setEditDeployStrategy] = useState<'local' | 'github_actions'>('local');
   const [editGhcrImage, setEditGhcrImage] = useState('');
@@ -1018,6 +1020,8 @@ export function ProjectsPage({
     setEditingProject(p);
     setEditDomain(p.domain);
     setEditPort(p.containerPort);
+    setEditContainerCommand(JSON.stringify(p.containerCommand ?? []));
+    setEditDockerRunArgs(JSON.stringify(p.dockerRunArgs ?? []));
     setEditBranch(p.branch);
     setEditDeployStrategy(p.deployStrategy === 'github_actions' ? 'github_actions' : 'local');
     setEditGhcrImage(p.ghcrImage || '');
@@ -1120,6 +1124,8 @@ export function ProjectsPage({
           body: JSON.stringify({
             domain: editDomain,
             containerPort: editPort,
+            containerCommand: JSON.parse(editContainerCommand),
+            ...(isAdmin ? { dockerRunArgs: JSON.parse(editDockerRunArgs) } : {}),
             branch: editBranch,
             deployStrategy: editDeployStrategy,
             ghcrImage: editGhcrImage,
@@ -2017,6 +2023,24 @@ export function ProjectsPage({
                   />
                 </div>
               </div>
+
+              {editingProject.buildMode === 'dockerfile' && (
+                <div>
+                  <label className="block text-slate-300 mb-1">فرمان داخل کانتینر (آرایه JSON)</label>
+                  <input dir="ltr" value={editContainerCommand} onChange={(e) => setEditContainerCommand(e.target.value)}
+                    placeholder={'["npm", "start"]'} className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                  <p className="text-slate-400 mt-1">خالی: []؛ این گزینه CMD پس از ایمیج را تغییر می‌دهد، نه پرچم‌های docker run یا ENTRYPOINT.</p>
+                </div>
+              )}
+
+              {isAdmin && editingProject.buildMode === 'dockerfile' && (
+                <div>
+                  <label className="block text-slate-300 mb-1">گزینه‌های docker run (فقط مدیر؛ آرایه JSON)</label>
+                  <input dir="ltr" value={editDockerRunArgs} onChange={(e) => setEditDockerRunArgs(e.target.value)}
+                    placeholder={'["--entrypoint", "/bin/sh"]'} className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                  <p className="text-slate-400 mt-1">این گزینه‌ها پیش از ایمیج افزوده می‌شوند و می‌توانند امنیت میزبان را تغییر دهند. بعد از استقرار مجدد اعمال می‌شوند.</p>
+                </div>
+              )}
 
               {/* Deploy Strategy Toggle */}
               <div className="space-y-2.5 pt-2 border-t border-[#1F2937]">

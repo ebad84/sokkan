@@ -216,11 +216,33 @@ case "$CMD" in
 
   backup)
     OUT="${1:-${INSTALL_DIR}/sokkan-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
-    echo "[+] Creating backup archive: ${OUT}"
-    tar -czf "$OUT" -C "$INSTALL_DIR" .env caddy data/panel.db 2>/dev/null || \
-      tar -czf "$OUT" -C "$INSTALL_DIR" .env caddy data
+    echo "[+] Creating SQLite-consistent configuration backup: ${OUT}"
+    umask 077
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    mkdir -p "$TMP_DIR/data"
+    # The live SQLite database uses WAL. Never copy panel.db directly: take an
+    # online backup inside the panel container, then stream the snapshot out.
+    run_docker exec sokkan-panel node -e '
+      process.umask(0o077);
+      const Database = require("better-sqlite3");
+      const fs = require("node:fs");
+      const file = `/tmp/sokkan-snapshot-${process.pid}-${Date.now()}.db`;
+      const db = new Database("/app/data/panel.db", { readonly: true, fileMustExist: true });
+      db.backup(file).then(() => {
+        db.close();
+        const stream = fs.createReadStream(file);
+        stream.on("end", () => fs.unlinkSync(file));
+        stream.on("error", err => { try { fs.unlinkSync(file); } catch {} console.error(err); process.exitCode = 1; });
+        stream.pipe(process.stdout);
+      }).catch(err => { try { db.close(); } catch {} try { fs.unlinkSync(file); } catch {} console.error(err); process.exitCode = 1; });
+    ' > "$TMP_DIR/data/panel.db"
+    tar -czf "$OUT" -C "$INSTALL_DIR" .env caddy -C "$TMP_DIR" data/panel.db
     chmod 600 "$OUT"
+    rm -rf "$TMP_DIR"
+    trap - EXIT
     echo "[+] Backup saved to ${OUT}"
+    echo "[!] This archive does NOT include application database contents or Docker volumes."
     ;;
 
   doctor)
