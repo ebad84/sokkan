@@ -125,5 +125,7 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   assert.equal((await request('/api/settings/deployment', 'GET', undefined, restored.data.token)).data.timeoutMinutes, 120);
   const restoredBackup = (await request('/api/backup/export', 'GET', undefined, restored.data.token)).data;
   assert.equal(restoredBackup.projects.find((p: any) => p.slug === 'compose-backup').composeWebService, 'api');
+  assert.equal(restoredBackup.projects.find((p: any) => p.slug === 'node').nodeBuildCommand, 'npm run build:prod');
+  assert.equal(restoredBackup.projects.find((p: any) => p.slug === 'node').buildMode, 'nodejs');
 
 });
