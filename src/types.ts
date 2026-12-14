@@ -213,7 +213,8 @@ export interface Project {
   slug: string;
   repoUrl: string;
   branch: string;
-  buildMode: 'dockerfile' | 'compose';
+  buildMode: 'dockerfile' | 'compose' | 'nodejs';
+  nodeBuildCommand: string;
   deployStrategy: 'local' | 'github_actions';
   ghcrImage: string;
   actionsComposeFile: string;

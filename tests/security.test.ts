@@ -59,6 +59,18 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   assert.equal((await request('/api/github/app/repos', 'GET', undefined, member)).status, 403);
   assert.equal((await request('/api/github/app/branches', 'GET', undefined, member)).status, 403);
   assert.equal((await request('/api/projects', 'POST', { repoUrl: 'example/test', buildMode: 'compose' }, member)).status, 403);
+  assert.equal((await request('/api/projects', 'POST', { repoUrl: 'example/node', buildMode: 'nodejs' }, member)).status, 403);
+  assert.equal((await request('/api/projects', 'POST', { repoUrl: 'example/nodebad', buildMode: 'nodejs', deployStrategy: 'github_actions' }, admin)).status, 400);
+  const nodeProject = await request('/api/projects', 'POST', { repoUrl: 'example/node', buildMode: 'nodejs', nodeBuildCommand: 'npm ci && npm run build', caddyEnabled: false }, admin);
+  assert.equal(nodeProject.status, 201);
+  const nodeId = nodeProject.data.project.id;
+  assert.equal(nodeProject.data.project.nodeBuildCommand, 'npm ci && npm run build');
+  assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {nodeBuildCommand:'pnpm build'}, member)).status, 403);
+  assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {nodeBuildCommand:'npm run build:prod'}, admin)).data.nodeBuildCommand, 'npm run build:prod');
+  assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {nodeBuildCommand:''}, admin)).status, 400);
+  assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {deployStrategy:'github_actions'}, admin)).status, 400);
+  assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {buildMode:'compose'}, admin)).status, 400);
+  assert.equal((await request('/api/backup/export', 'GET', undefined, admin)).data.projects.find((p: any)=>p.id===nodeId).nodeBuildCommand, 'npm run build:prod');
   const project = await request('/api/projects', 'POST', { repoUrl: 'example/test', buildMode: 'dockerfile', caddyEnabled: false }, admin);
   assert.equal(project.status, 201);
   const projectId = project.data.project.id;

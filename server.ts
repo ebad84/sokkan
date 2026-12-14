@@ -1,3 +1,4 @@
+import { validateNodeBuildCommand } from './server/nodeBuild.ts';
 import { validateContainerCommand } from './server/containerCommand.ts';
 import 'dotenv/config';
 import { DEPLOYMENT_TIMEOUT_KEY, getDeploymentTimeoutMinutes, isValidDeploymentTimeout } from './server/deploymentTimeout.ts';
@@ -409,6 +410,7 @@ function serializeProject(p: ProjectRow) {
     repoUrl: p.repo_url,
     branch: p.branch,
     buildMode: p.build_mode,
+    nodeBuildCommand: p.node_build_command,
     deployStrategy: p.deploy_strategy === 'github_actions' ? 'github_actions' : 'local',
     ghcrImage: p.ghcr_image || '',
     actionsComposeFile: p.actions_compose_file || '',
@@ -1935,12 +1937,14 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
     }
 
     const branch = validateBranchName(String(body.branch || 'main'));
-    const buildMode = body.buildMode === 'compose' ? 'compose' : 'dockerfile';
-    if (buildMode === 'compose' && user.role !== 'admin') {
-      res.status(403).json({ error: 'استقرار Compose تنها برای مدیران مجاز است.' });
+    const buildMode = body.buildMode === 'compose' || body.buildMode === 'nodejs' ? body.buildMode : 'dockerfile';
+    const nodeBuildCommand = buildMode === 'nodejs' ? validateNodeBuildCommand(body.nodeBuildCommand ?? 'npm ci && npm run build') : '';
+    if ((buildMode === 'compose' || buildMode === 'nodejs') && user.role !== 'admin') {
+      res.status(403).json({ error: 'استقرار Compose یا Node.js تنها برای مدیران مجاز است.' });
       return;
     }
     const deployStrategy = body.deployStrategy === 'github_actions' ? 'github_actions' : 'local';
+    if (buildMode === 'nodejs' && deployStrategy !== 'local') { res.status(400).json({ error: 'بیلد Node.js فقط روی سرور پشتیبانی می‌شود.' }); return; }
     const ghcrImage = typeof body.ghcrImage === 'string' ? body.ghcrImage.trim() : '';
     if (ghcrImage && (!/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/.test(ghcrImage) || ghcrImage.includes('..'))) {
       res.status(400).json({ error: 'فرمت آدرس ایمیج GHCR نامعتبر است.' });
@@ -2054,6 +2058,7 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       now,
     );
 
+    if (nodeBuildCommand) db.prepare('UPDATE projects SET node_build_command = ? WHERE id = ?').run(nodeBuildCommand, id);
     if (composeWebService) db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(composeWebService, id);
 
     if (privateNet) {
@@ -2281,17 +2286,21 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
     const name = body.name !== undefined ? String(body.name).trim() : existing.name;
     const branch = body.branch !== undefined ? validateBranchName(String(body.branch)) : existing.branch;
     const buildMode =
-      body.buildMode === 'compose' || body.buildMode === 'dockerfile'
+      body.buildMode === 'compose' || body.buildMode === 'dockerfile' || body.buildMode === 'nodejs'
         ? body.buildMode
         : existing.build_mode;
-    if (buildMode === 'compose' && user.role !== 'admin') {
-      res.status(403).json({ error: 'استقرار Compose تنها برای مدیران مجاز است.' });
+    if ((buildMode === 'compose' || buildMode === 'nodejs') && user.role !== 'admin') {
+      res.status(403).json({ error: 'استقرار Compose یا Node.js تنها برای مدیران مجاز است.' });
       return;
     }
+    if (buildMode !== existing.build_mode && (buildMode === 'nodejs' || existing.build_mode === 'nodejs')) { res.status(400).json({ error: 'تغییر به حالت Node.js یا خروج از آن در پروژه موجود پشتیبانی نمی‌شود.' }); return; }
     const deployStrategy =
       body.deployStrategy === 'github_actions' || body.deployStrategy === 'local'
         ? body.deployStrategy
         : existing.deploy_strategy || 'local';
+    if (body.nodeBuildCommand !== undefined && user.role !== 'admin') { res.status(403).json({ error: 'تنها مدیر می‌تواند دستور بیلد را تغییر دهد.' }); return; }
+    const nodeBuildCommand = buildMode === 'nodejs' ? validateNodeBuildCommand(body.nodeBuildCommand ?? (existing.node_build_command || 'npm ci && npm run build')) : '';
+    if (buildMode === 'nodejs' && deployStrategy !== 'local') { res.status(400).json({ error: 'بیلد Node.js فقط روی سرور پشتیبانی می‌شود.' }); return; }
     const ghcrImage =
       body.ghcrImage !== undefined ? String(body.ghcrImage).trim() : existing.ghcr_image || '';
     if (ghcrImage && (!/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/.test(ghcrImage) || ghcrImage.includes('..'))) {
@@ -2444,6 +2453,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       id,
     );
 
+    if (buildMode === 'nodejs') db.prepare('UPDATE projects SET node_build_command = ? WHERE id = ?').run(nodeBuildCommand, id);
     if (body.composeWebService !== undefined) db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(composeWebService, id);
 
     if (updatedEnvMap) {
@@ -3540,6 +3550,7 @@ function buildFullBackupPayload(): Record<string, unknown> {
         repoUrl: p.repo_url,
         branch: p.branch,
         buildMode: p.build_mode,
+        nodeBuildCommand: p.node_build_command,
         deployStrategy: p.deploy_strategy || 'local',
         ghcrImage: p.ghcr_image || '',
         actionsComposeFile: p.actions_compose_file || '',
@@ -3953,8 +3964,8 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           slug,
           canonicalUrl,
           branch,
-          rawProj.buildMode === 'compose' ? 'compose' : 'dockerfile',
-          rawProj.deployStrategy === 'github_actions' ? 'github_actions' : 'local',
+          rawProj.buildMode === 'compose' || rawProj.buildMode === 'nodejs' ? rawProj.buildMode : 'dockerfile',
+          rawProj.buildMode !== 'nodejs' && rawProj.deployStrategy === 'github_actions' ? 'github_actions' : 'local',
           typeof rawProj.ghcrImage === 'string' ? rawProj.ghcrImage.trim() : '',
           typeof rawProj.actionsComposeFile === 'string' ? rawProj.actionsComposeFile.trim() : '',
           rawProj.useGhcrMirror === true ? 1 : 0,
@@ -3981,6 +3992,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           typeof rawProj.updatedAt === 'string' && rawProj.updatedAt ? rawProj.updatedAt : now,
         );
 
+        if (rawProj.buildMode === 'nodejs') db.prepare('UPDATE projects SET node_build_command = ? WHERE id = ?').run(validateNodeBuildCommand(rawProj.nodeBuildCommand ?? 'npm ci && npm run build'), id);
         if (primaryNetId) {
           syncPrimaryNetworkAttachment('project', id, slug, primaryNetId, null);
         }

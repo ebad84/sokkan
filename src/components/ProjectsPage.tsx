@@ -64,7 +64,7 @@ function extractOwnerRepoFromUrl(rawUrl: string): { owner: string; repo: string 
 
 function buildSampleActionsWorkflow(opts: {
   branch: string;
-  buildMode: 'dockerfile' | 'compose';
+  buildMode: 'dockerfile' | 'compose' | 'nodejs';
   buildFilePath: string;
   ghcrImage: string;
   repoUrl: string;
@@ -538,7 +538,8 @@ export function ProjectsPage({
   const [nameTouched, setNameTouched] = useState(false);
   const [slugTouched, setSlugTouched] = useState(false);
   const [branch, setBranch] = useState('main');
-  const [buildMode, setBuildMode] = useState<'dockerfile' | 'compose'>('dockerfile');
+  const [buildMode, setBuildMode] = useState<'dockerfile' | 'compose' | 'nodejs'>('dockerfile');
+  const [nodeBuildCommand, setNodeBuildCommand] = useState('npm ci && npm run build');
   const [deployStrategy, setDeployStrategy] = useState<'local' | 'github_actions'>('local');
   const [ghcrImage, setGhcrImage] = useState('');
   const [actionsComposeFile, setActionsComposeFile] = useState('docker-compose.ghcr.yml');
@@ -584,6 +585,7 @@ export function ProjectsPage({
   const [editDomain, setEditDomain] = useState('');
   const [editPort, setEditPort] = useState(3000);
   const [editContainerCommand, setEditContainerCommand] = useState('[]');
+  const [editNodeBuildCommand, setEditNodeBuildCommand] = useState('');
   const [editDockerRunArgs, setEditDockerRunArgs] = useState('[]');
   const [editComposeWebService, setEditComposeWebService] = useState('');
   const [editBranch, setEditBranch] = useState('main');
@@ -827,6 +829,7 @@ export function ProjectsPage({
             repoUrl,
             branch,
             buildMode,
+            ...(buildMode === 'nodejs' ? { nodeBuildCommand } : {}),
             deployStrategy,
             ghcrImage,
             actionsComposeFile,
@@ -1063,6 +1066,7 @@ export function ProjectsPage({
     setEditDomain(p.domain);
     setEditPort(p.containerPort);
     setEditContainerCommand(JSON.stringify(p.containerCommand ?? []));
+    setEditNodeBuildCommand(p.nodeBuildCommand || 'npm ci && npm run build');
     setEditDockerRunArgs(JSON.stringify(p.dockerRunArgs ?? []));
     setEditComposeWebService(p.composeWebService || '');
     setEditBranch(p.branch);
@@ -1168,6 +1172,7 @@ export function ProjectsPage({
             domain: editDomain,
             containerPort: editPort,
             containerCommand: JSON.parse(editContainerCommand),
+            ...(isAdmin && editingProject.buildMode === 'nodejs' ? { nodeBuildCommand: editNodeBuildCommand } : {}),
             ...(isAdmin && editingProject.buildMode === 'compose' ? { composeWebService: editComposeWebService } : {}),
             ...(isAdmin ? { dockerRunArgs: JSON.parse(editDockerRunArgs) } : {}),
             branch: editBranch,
@@ -1467,7 +1472,7 @@ export function ProjectsPage({
                         {p.branch}
                       </span>
                       <span>·</span>
-                      <span className="font-mono">{p.buildMode === 'compose' ? p.buildFilePath : `Dockerfile:${p.containerPort}`}</span>
+                      <span className="font-mono">{p.buildMode === 'compose' ? p.buildFilePath : p.buildMode === 'nodejs' ? `Node.js:${p.containerPort}` : `Dockerfile:${p.containerPort}`}</span>
                       {p.domain && (
                         <>
                           <span>·</span>
@@ -1776,17 +1781,26 @@ export function ProjectsPage({
                   <select
                     value={buildMode}
                     onChange={(e) => {
-                      const mode = e.target.value as 'dockerfile' | 'compose';
+                      const mode = e.target.value as 'dockerfile' | 'compose' | 'nodejs';
                       setBuildMode(mode);
+                      if (mode === 'nodejs') setDeployStrategy('local');
                       setBuildFilePath(mode === 'compose' ? 'docker-compose.yml' : 'Dockerfile');
                     }}
                     className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-sky-500"
                   >
                     <option value="dockerfile">Dockerfile تکی</option>
                     <option value="compose">Docker Compose</option>
+                    {isAdmin && <option value="nodejs">Node.js — Build Command</option>}
                   </select>
                 </div>
-                <div>
+                {buildMode === 'nodejs' && (
+                  <div>
+                    <label className="block text-slate-300 mb-1">Build Command</label>
+                    <input dir="ltr" required value={nodeBuildCommand} onChange={(e) => setNodeBuildCommand(e.target.value)} className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                    <p className="text-slate-400 mt-1">Node.js 22، فقط بیلد روی سرور؛ اجرا در کانتینر بیلد. دستور پیش‌فرض اجرا npm start است. رمز یا توکن را داخل دستور ننویسید. فایل‌های .env وارد بیلد نمی‌شوند.</p>
+                  </div>
+                )}
+                {buildMode !== 'nodejs' && <div>
                   <label className="block text-slate-300 mb-1">مسیر فایل بیلد</label>
                   <input
                     type="text"
@@ -1794,7 +1808,7 @@ export function ProjectsPage({
                     onChange={(e) => setBuildFilePath(e.target.value)}
                     className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-sky-500"
                   />
-                </div>
+                </div>}
                 {isAdmin && buildMode === 'compose' && (
                   <div>
                     <label className="block text-slate-300 mb-1">نام سرویس وب در Compose</label>
@@ -1838,6 +1852,7 @@ export function ProjectsPage({
                   </button>
                   <button
                     type="button"
+                    disabled={buildMode === 'nodejs'}
                     onClick={() => {
                       setDeployStrategy('github_actions');
                       setPollingIntervalSec(0);
@@ -2108,7 +2123,14 @@ export function ProjectsPage({
                 </div>
               )}
 
-              {editingProject.buildMode === 'dockerfile' && (
+              {isAdmin && editingProject.buildMode === 'nodejs' && (
+                <div><label className="block text-slate-300 mb-1">Build Command</label>
+                  <input dir="ltr" required value={editNodeBuildCommand} onChange={(e) => setEditNodeBuildCommand(e.target.value)} className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                  <p className="text-slate-400 mt-1">بعد از استقرار مجدد اعمال می‌شود. دستور در کانتینر بیلد اجرا می‌شود؛ رمز و توکن را در آن ننویسید.</p>
+                </div>
+              )}
+
+              {editingProject.buildMode !== 'compose' && (
                 <div>
                   <label className="block text-slate-300 mb-1">فرمان داخل کانتینر (آرایه JSON)</label>
                   <input dir="ltr" value={editContainerCommand} onChange={(e) => setEditContainerCommand(e.target.value)}
@@ -2117,7 +2139,7 @@ export function ProjectsPage({
                 </div>
               )}
 
-              {isAdmin && editingProject.buildMode === 'dockerfile' && (
+              {isAdmin && editingProject.buildMode !== 'compose' && (
                 <div>
                   <label className="block text-slate-300 mb-1">گزینه‌های docker run (فقط مدیر؛ آرایه JSON)</label>
                   <input dir="ltr" value={editDockerRunArgs} onChange={(e) => setEditDockerRunArgs(e.target.value)}
@@ -2144,6 +2166,7 @@ export function ProjectsPage({
                   </button>
                   <button
                     type="button"
+                    disabled={editingProject.buildMode === 'nodejs'}
                     onClick={() => setEditDeployStrategy('github_actions')}
                     className={`text-right p-2.5 rounded-lg border transition-colors cursor-pointer ${
                       editDeployStrategy === 'github_actions'

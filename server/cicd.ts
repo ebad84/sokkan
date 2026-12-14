@@ -26,6 +26,7 @@ import {
   validateBranchName,
 } from './github.ts';
 import { resolveGitHubTokenForRepo } from './githubApp.ts';
+import { createNodeBuildFiles } from './nodeBuild.ts';
 import { validateContainerCommand } from './containerCommand.ts';
 import { projectResourceArgs } from './resourceLimits.ts';
 import { deploymentTimeoutSignal, getDeploymentTimeoutMinutes } from './deploymentTimeout.ts';
@@ -392,7 +393,7 @@ export async function triggerDeployment(
   }
 
   const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
-  if ((project.build_mode === 'compose' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
+  if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
     throw new Error('استقرار Compose یا گزینه‌های سفارشی Docker نیازمند مدیر فعال است.');
   }
   // Acquire before any await: simultaneous webhooks must not race.
@@ -456,7 +457,7 @@ async function pumpDeployQueue(): Promise<void> {
       // Re-check authorization at execution, including queued jobs surviving restarts.
       const admin = job.requested_by_admin_id && db.prepare("SELECT 1 FROM users WHERE id = ? AND role = 'admin' AND is_active = 1").get(job.requested_by_admin_id);
       const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
-      if ((project.build_mode === 'compose' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !admin && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
+      if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !admin && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
         const message = 'دسترسی لازم برای استقرار Compose دیگر معتبر نیست.';
         db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
           .run(new Date().toISOString(), message, message, job.id);
@@ -497,7 +498,7 @@ async function executePipeline(
 
   try {
     // Validate limits before touching an existing container.
-    const resourceArgs = project.build_mode === 'dockerfile' ? projectResourceArgs() : [];
+    const resourceArgs = project.build_mode !== 'compose' ? projectResourceArgs() : [];
     const containerCommand = validateContainerCommand(JSON.parse(project.container_command_json));
     const dockerRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
     setDeployProgress(deploymentId, 'git', 'بررسی اتصال و آخرین کامیت گیتهاب...', 8);
@@ -580,9 +581,10 @@ async function executePipeline(
           `دستور معادل روی VPS (BuildKit): docker compose -f ${project.build_file_path} up -d --build (شبکه: ${targetNetNames.join(', ')})`,
         );
       } else {
+        if (project.build_mode === 'nodejs') appendDeployLog(deploymentId, 'پیش‌نمایش حالت Node.js: دستور بیلد واقعاً اجرا نشده است.');
         appendDeployLog(
           deploymentId,
-          `دستور معادل روی VPS (BuildKit): docker build -t ${containerName}:latest -f ${project.build_file_path} ${project.dockerfile_context}`,
+          `دستور معادل روی VPS (BuildKit): docker build -t ${containerName}:latest -f ${project.build_mode === 'nodejs' ? '<generated Dockerfile>' : project.build_file_path} ${project.dockerfile_context}`,
         );
         appendDeployLog(
           deploymentId,
@@ -947,11 +949,7 @@ async function executePipeline(
       appendDeployLog(deploymentId, `اجرای docker compose (BuildKit) با فایل ${composeFile}...`);
       await runCompose(composeFile, ['-d', '--build', '--remove-orphans']);
     } else {
-      const dockerfileRel = resolveConfinedBuildFile(
-        workspaceDir,
-        project.build_file_path,
-        'Dockerfile',
-      );
+      const dockerfileRel = project.build_mode === 'nodejs' ? '' : resolveConfinedBuildFile(workspaceDir, project.build_file_path, 'Dockerfile');
       const contextRel = project.dockerfile_context?.trim() || '.';
       const resolvedContext = path.resolve(workspaceDir, contextRel);
       if (
@@ -961,17 +959,15 @@ async function executePipeline(
         throw new Error('مسیر کانتکست بیلد خارج از فضای کاری پروژه است.');
       }
 
+      if (project.build_mode === 'nodejs' && contextRel !== '.') throw new Error('حالت Node.js فقط کانتکست ریشه پروژه را پشتیبانی می‌کند.');
       const imageTag = `${containerName}:latest`;
       setDeployProgress(deploymentId, 'build', `ساخت ایمیج داکر ${imageTag} با BuildKit...`, 30);
       appendDeployLog(deploymentId, `ساخت ایمیج داکر ${imageTag} با BuildKit...`);
-      const buildCode = await runCommandSafe(
-        'docker',
-        ['build', '-t', imageTag, '-f', dockerfileRel, contextRel],
-        workspaceDir,
-        deploymentId,
-        undefined,
-        secretsToMask,
-      );
+      const nodeFiles = project.build_mode === 'nodejs' ? createNodeBuildFiles(workspaceDir, project.node_build_command) : null;
+      let buildCode: number;
+      try {
+        buildCode = await runCommandSafe('docker', ['build', '-t', imageTag, '-f', nodeFiles?.dockerfile ?? dockerfileRel, contextRel], workspaceDir, deploymentId, undefined, secretsToMask);
+      } finally { nodeFiles?.cleanup(); }
       if (buildCode !== 0) {
         throw new Error(`ساخت ایمیج داکر ناموفق بود (کد ${buildCode}).`);
       }
