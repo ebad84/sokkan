@@ -2,13 +2,15 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { decryptSecret, generateRandomHex } from './crypto.ts';
+import { decryptSecret, generateRandomHex, tryDecryptSecret } from './crypto.ts';
 import { getDataDir, getResourcePrivateNetworks, type ServiceRow } from './db.ts';
 import {
   connectContainerToNetwork,
   ensureDockerNetwork,
   isDockerAvailable,
+  listDockerVolumesByPrefix,
   performContainerAction,
+  removeDockerVolume,
 } from './docker.ts';
 
 const execFileAsync = promisify(execFile);
@@ -343,13 +345,20 @@ export function buildConnectionSummary(
   }
 }
 
-export function serializeService(row: ServiceRow) {
-  let envMap: Record<string, string> = {};
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
   try {
-    envMap = JSON.parse(decryptSecret(row.env_vars_enc) || '{}') as Record<string, string>;
+    return JSON.parse(raw) as T;
   } catch {
-    envMap = {};
+    return fallback;
   }
+}
+
+export function serializeService(row: ServiceRow) {
+  const decrypted = tryDecryptSecret(row.env_vars_enc);
+  const envMap = decrypted.error
+    ? {}
+    : safeJsonParse<Record<string, string>>(decrypted.value, {});
   const { internalHost, connectionUrl } = buildConnectionSummary(row, envMap);
   const networks = getResourcePrivateNetworks('service', row.id, row.private_network_id).map((n) => ({
     id: n.id,
@@ -379,6 +388,7 @@ export function serializeService(row: ServiceRow) {
     ownerUserId: row.owner_user_id,
     privateNetworkId: row.private_network_id,
     networks,
+    ...(decrypted.error ? { decryptionError: decrypted.error } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -398,16 +408,36 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
       ? privateNets.map((n) => `${n.name} (${n.docker_name})`).join('، ')
       : fallbackNetwork;
 
-  const envMap = JSON.parse(decryptSecret(row.env_vars_enc) || '{}') as Record<string, string>;
-  const volumes = JSON.parse(row.volumes_json || '[]') as Array<{ name: string; mountPath: string }>;
-  const cmdArgs = JSON.parse(row.command_json || '[]') as string[];
+  let envMap: Record<string, string>;
+  try {
+    envMap = safeJsonParse<Record<string, string>>(decryptSecret(row.env_vars_enc), {});
+  } catch (err) {
+    return {
+      executionMode: 'vps',
+      status: 'error',
+      message: err instanceof Error ? err.message : 'خطا در رمزگشایی متغیرهای محیطی سرویس.',
+    };
+  }
+  const volumes = safeJsonParse<Array<{ name: string; mountPath: string }>>(row.volumes_json, []);
+  const cmdArgs = safeJsonParse<string[]>(row.command_json, []);
+
+  for (const vol of volumes) {
+    const mp = String(vol?.mountPath || '');
+    if (!mp.startsWith('/') || mp.includes(':') || mp.includes('\0') || mp.includes('..')) {
+      return {
+        executionMode: 'vps',
+        status: 'error',
+        message: `مسیر mount نامعتبر برای والیوم ${String(vol?.name || '')}`,
+      };
+    }
+  }
 
   const dockerUp = await isDockerAvailable();
   if (!dockerUp) {
     return {
       executionMode: 'sandbox',
-      status: 'running',
-      message: `ثبت شد (حالت پیش‌نمایش بدون داکر) — روی VPS کانتینر ${containerName} (نام میزبان جایگزین: ${row.slug}) با ایمیج ${row.image} روی شبکه ${networkLabel} اجرا می‌شود.`,
+      status: 'error',
+      message: `داکر در دسترس نیست — سرویس ${containerName} راه‌اندازی نشد.`,
     };
   }
 
@@ -438,7 +468,17 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
     const envEntries = Object.entries(envMap).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
     if (envEntries.length > 0) {
       const content =
-        envEntries.map(([k, v]) => `${k}=${String(v).replace(/[\r\n]+/g, ' ')}`).join('\n') + '\n';
+        envEntries
+          .map(([k, v]) => {
+            const raw = String(v).replace(/\0/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+            // Docker --env-file does not parse quoted multiline escapes reliably;
+            // preserve safe single-line values verbatim and only strip raw CR/LF if unavoidable.
+            if (raw.includes('\n')) {
+              return `${k}=${raw.replace(/\n/g, '\\n')}`;
+            }
+            return `${k}=${raw}`;
+          })
+          .join('\n') + '\n';
       fs.writeFileSync(envFilePath, content, { mode: 0o600 });
     } else if (fs.existsSync(envFilePath)) {
       fs.unlinkSync(envFilePath);
@@ -456,7 +496,7 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
       '--restart',
       'unless-stopped',
       '--memory',
-      `${Math.max(64, Math.min(2048, row.mem_limit_mb))}m`,
+      `${Math.max(64, Math.min(16384, Number.isFinite(row.mem_limit_mb) ? row.mem_limit_mb : 256))}m`,
       '--label',
       'sokkan.managed=true',
       '--label',
@@ -500,13 +540,40 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
   }
 }
 
-export async function removeServiceContainer(slug: string): Promise<void> {
-  const dockerUp = await isDockerAvailable();
-  if (!dockerUp) return;
-  const containerName = `sokkan-${slug}`;
-  await performContainerAction(containerName, 'remove').catch(() => {});
+export async function removeServiceContainer(
+  slug: string,
+  options?: { removeVolumes?: boolean },
+): Promise<{ volumesKept: string[]; volumesRemoved: string[]; warnings: string[] }> {
+  const result = { volumesKept: [] as string[], volumesRemoved: [] as string[], warnings: [] as string[] };
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(slug)) {
+    throw new Error('اسلاگ سرویس نامعتبر است');
+  }
   const envFilePath = path.join(getDataDir(), 'service-envs', `${slug}.env`);
   if (fs.existsSync(envFilePath)) {
     fs.unlinkSync(envFilePath);
   }
+  const dockerUp = await isDockerAvailable();
+  if (!dockerUp) return result;
+  const containerName = `sokkan-${slug}`;
+  await performContainerAction(containerName, 'remove').catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/404|No such container/i.test(msg)) {
+      result.warnings.push(`حذف کانتینر ${containerName}: ${msg}`);
+    }
+  });
+  const prefix = `sokkan-svc-${slug}-`;
+  const volumes = await listDockerVolumesByPrefix(prefix);
+  if (options?.removeVolumes) {
+    for (const vol of volumes) {
+      try {
+        await removeDockerVolume(vol);
+        result.volumesRemoved.push(vol);
+      } catch (err) {
+        result.warnings.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+  } else {
+    result.volumesKept = volumes;
+  }
+  return result;
 }

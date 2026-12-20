@@ -20,7 +20,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund --legacy-peer-deps
 
 COPY . .
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
 FROM nodebase
 WORKDIR /app
@@ -41,12 +41,16 @@ COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/l
 COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/server.ts ./server.ts
-COPY --from=builder /app/server ./server
+COPY --from=builder /app/dist-server ./dist-server
 
+ARG SOKKAN_COMMIT_SHA=unknown
 ENV NODE_ENV=production \
     DOCKER_BUILDKIT=1 \
-    COMPOSE_DOCKER_CLI_BUILD=1
+    COMPOSE_DOCKER_CLI_BUILD=1 \
+    SOKKAN_COMMIT_SHA=${SOKKAN_COMMIT_SHA}
 EXPOSE 3000
 
-CMD ["./node_modules/.bin/tsx", "server.ts"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "dist-server/server.js"]

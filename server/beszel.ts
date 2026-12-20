@@ -116,7 +116,16 @@ export function restoreBeszelConfigFromBackup(input: {
   }
 }
 
-async function authenticateBeszel(baseUrl: string, email: string, password: string): Promise<string> {
+const beszelTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+
+async function authenticateBeszel(baseUrl: string, email: string, password: string, forceRefresh = false): Promise<string> {
+  const cacheKey = `${baseUrl}|${email}`;
+  if (!forceRefresh) {
+    const cached = beszelTokenCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > Date.now()) {
+      return cached.token;
+    }
+  }
   const endpoints = [
     `${baseUrl}/api/collections/users/auth-with-password`,
     `${baseUrl}/api/collections/_superusers/auth-with-password`,
@@ -127,11 +136,13 @@ async function authenticateBeszel(baseUrl: string, email: string, password: stri
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identity: email, password }),
+      redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
     if (res.ok) {
       const data = (await res.json()) as { token?: string };
       if (data.token) {
+        beszelTokenCache.set(cacheKey, { token: data.token, expiresAtMs: Date.now() + 10 * 60 * 1000 });
         return data.token;
       }
     }
@@ -156,13 +167,23 @@ export async function fetchBeszelTelemetry(): Promise<{
 
   try {
     const cleanUrl = validateBeszelUrl(url);
-    const token = await authenticateBeszel(cleanUrl, email, password);
-    const headers = { Authorization: token };
+    let token = await authenticateBeszel(cleanUrl, email, password);
+    let headers = { Authorization: token };
 
-    const sysRes = await fetch(`${cleanUrl}/api/collections/systems/records?perPage=20`, {
+    let sysRes = await fetch(`${cleanUrl}/api/collections/systems/records?perPage=20`, {
       headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
+    if (sysRes.status === 401) {
+      token = await authenticateBeszel(cleanUrl, email, password, true);
+      headers = { Authorization: token };
+      sysRes = await fetch(`${cleanUrl}/api/collections/systems/records?perPage=20`, {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+      });
+    }
     if (!sysRes.ok) {
       throw new Error(`خطای دریافت سیستم‌ها از Beszel (${sysRes.status})`);
     }
@@ -191,12 +212,15 @@ export async function fetchBeszelTelemetry(): Promise<{
 
     let history: BeszelStatPoint[] = [];
     if (systems.length > 0) {
-      const primaryId = encodeURIComponent(systems[0].id);
-      const statsRes = await fetch(
-        `${cleanUrl}/api/collections/system_stats/records?filter=(system='${primaryId}')&sort=-created&perPage=30`,
-        { headers, signal: AbortSignal.timeout(8000) },
-      );
-      if (statsRes.ok) {
+      const rawPrimaryId = systems[0].id;
+      const safePrimaryId = /^[A-Za-z0-9_-]+$/.test(rawPrimaryId) ? encodeURIComponent(rawPrimaryId) : '';
+      const statsRes = safePrimaryId
+        ? await fetch(
+            `${cleanUrl}/api/collections/system_stats/records?filter=(system='${safePrimaryId}')&sort=-created&perPage=30`,
+            { headers, redirect: 'error', signal: AbortSignal.timeout(8000) },
+          )
+        : null;
+      if (statsRes && statsRes.ok) {
         const statsData = (await statsRes.json()) as {
           items?: Array<{
             created: string;

@@ -125,8 +125,13 @@ echo "vm.swappiness=${SWAP_SWAPPINESS}" | sudo tee /etc/sysctl.d/99-swap.conf >/
 sudo sysctl --system >/dev/null
 
 log "4/11 Hardening SSH (port remains 22)"
+PERMIT_ROOT_LOGIN="no"
+if ! getent group sudo 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -vq '^root$' && [ "$TARGET_USER" = "root" ]; then
+  warn "No non-root sudo user detected — keeping PermitRootLogin prohibit-password to avoid locking you out."
+  PERMIT_ROOT_LOGIN="prohibit-password"
+fi
 sudo tee /etc/ssh/sshd_config.d/00-hardening.conf >/dev/null <<SSH
-PermitRootLogin no
+PermitRootLogin ${PERMIT_ROOT_LOGIN}
 PasswordAuthentication ${ALLOW_PASSWORD_LOGIN}
 KbdInteractiveAuthentication no
 MaxAuthTries 3
@@ -159,9 +164,9 @@ sudo ufw --force enable
 
 ############################ DOCKER (IRAN-FRIENDLY) ############################
 log "7/11 Installing Docker from Ubuntu repository"
-sudo rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc
-sudo apt-get update
 if ! command -v docker >/dev/null 2>&1; then
+  sudo rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc
+  sudo apt-get update
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-buildx 2>/dev/null || true
 elif ! docker compose version >/dev/null 2>&1; then
@@ -177,22 +182,15 @@ HUB_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docke
 GHCR_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || echo "000")
 echo "Docker Hub HTTP code: ${HUB_CODE} | GHCR HTTP code: ${GHCR_CODE}"
 GHCR_MIRROR_VAL=""
+EXISTING_DAEMON_JSON="{}"
+if [ -s /etc/docker/daemon.json ]; then
+  EXISTING_DAEMON_JSON="$(sudo cat /etc/docker/daemon.json | jq '.' 2>/dev/null || echo '{}')"
+fi
 if [ "$HUB_CODE" = "401" ]; then
-  sudo tee /etc/docker/daemon.json >/dev/null <<'JSON'
-{
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "10m", "max-file": "3" }
-}
-JSON
+  printf '%s\n' "$EXISTING_DAEMON_JSON" | jq '. + {"log-driver": (.["log-driver"] // "json-file"), "log-opts": (.["log-opts"] // {"max-size": "10m", "max-file": "3"})}' | sudo tee /etc/docker/daemon.json >/dev/null
 else
   warn "Docker Hub blocked or unreachable (${HUB_CODE}) -> enabling Iranian registry mirrors"
-  sudo tee /etc/docker/daemon.json >/dev/null <<JSON
-{
-  "registry-mirrors": ${DOCKER_MIRRORS},
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "10m", "max-file": "3" }
-}
-JSON
+  printf '%s\n' "$EXISTING_DAEMON_JSON" | jq --argjson mirrors "$DOCKER_MIRRORS" '. + {"registry-mirrors": (((.["registry-mirrors"] // []) + $mirrors) | unique), "log-driver": (.["log-driver"] // "json-file"), "log-opts": (.["log-opts"] // {"max-size": "10m", "max-file": "3"})}' | sudo tee /etc/docker/daemon.json >/dev/null
 fi
 if [ "$GHCR_CODE" != "401" ] && [ "$GHCR_CODE" != "200" ]; then
   warn "GHCR unreachable or restricted (${GHCR_CODE}) -> enabling Shecan GHCR mirror (mirror-ghcr.pkg.shecan.ir)"
@@ -225,9 +223,13 @@ curl -s -o /dev/null -m 10 -w '%{http_code}\n' https://acme-v02.api.letsencrypt.
 ############################ INFRA + SOKKAN ############################
 log "10/11 Generating .env, Caddyfile, enable-agent.sh, and installing 'sokkan' CLI"
 cd "$INSTALL_DIR"
+WORKSPACE_GROUP_GID="${WORKSPACE_GROUP_GID:-10001}"
 mkdir -p "${INSTALL_DIR}/data/workspaces" "${INSTALL_DIR}/caddy"
+sudo chgrp "$WORKSPACE_GROUP_GID" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+sudo chmod 2775 "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
 
 if [ ! -f "${INSTALL_DIR}/.env" ]; then
+  umask 077
   SESSION_SECRET="$(openssl rand -hex 32)"
   DATA_ENCRYPTION_KEY="$(openssl rand -hex 32)"
   cat <<EOF > "${INSTALL_DIR}/.env"
@@ -237,6 +239,9 @@ SESSION_SECRET=${SESSION_SECRET}
 DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY}
 DATA_DIR=/app/data
 WORKSPACES_DIR=/app/data/workspaces
+WORKSPACE_GROUP_GID=${WORKSPACE_GROUP_GID}
+TRUST_PROXY=loopback
+ALLOW_CROSS_SITE_IFRAME=false
 DOCKER_NETWORK=${DOCKER_NET}
 CADDYFILE_PATH=/etc/caddy/Caddyfile
 CADDY_ADMIN_URL=
@@ -249,6 +254,9 @@ EOF
 else
   grep -q '^DOCKER_NETWORK=' "${INSTALL_DIR}/.env" || echo "DOCKER_NETWORK=${DOCKER_NET}" >> "${INSTALL_DIR}/.env"
   grep -q '^CADDY_CONTAINER_NAME=' "${INSTALL_DIR}/.env" || echo "CADDY_CONTAINER_NAME=caddy" >> "${INSTALL_DIR}/.env"
+  grep -q '^WORKSPACE_GROUP_GID=' "${INSTALL_DIR}/.env" || echo "WORKSPACE_GROUP_GID=${WORKSPACE_GROUP_GID}" >> "${INSTALL_DIR}/.env"
+  grep -q '^TRUST_PROXY=' "${INSTALL_DIR}/.env" || echo "TRUST_PROXY=loopback" >> "${INSTALL_DIR}/.env"
+  grep -q '^ALLOW_CROSS_SITE_IFRAME=' "${INSTALL_DIR}/.env" || echo "ALLOW_CROSS_SITE_IFRAME=false" >> "${INSTALL_DIR}/.env"
   grep -q '^BESZEL_KEY=' "${INSTALL_DIR}/.env" || echo "BESZEL_KEY=" >> "${INSTALL_DIR}/.env"
   grep -q '^GHCR_MIRROR=' "${INSTALL_DIR}/.env" || echo "GHCR_MIRROR=${GHCR_MIRROR_VAL}" >> "${INSTALL_DIR}/.env"
   echo "Existing .env preserved."
@@ -273,7 +281,7 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
   fi
 
   echo "Generating bcrypt hash via caddy:2..."
-  BASIC_AUTH_HASH="$(sudo docker run --rm caddy:2 caddy hash-password --plaintext "$BASIC_AUTH_PASS")"
+  BASIC_AUTH_HASH="$(printf '%s\n%s\n' "$BASIC_AUTH_PASS" "$BASIC_AUTH_PASS" | sudo docker run --rm -i caddy:2 caddy hash-password)"
 
   {
     printf '{\n'
@@ -286,6 +294,9 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
     printf '%s {\n' "$PANEL_FQDN"
     printf '  encode zstd gzip\n\n'
     printf '  handle /api/webhooks/* {\n'
+    printf '    reverse_proxy sokkan-panel:%s\n' "$PANEL_PORT"
+    printf '  }\n\n'
+    printf '  handle /api/health {\n'
     printf '    reverse_proxy sokkan-panel:%s\n' "$PANEL_PORT"
     printf '  }\n\n'
     printf '  handle {\n'
@@ -340,6 +351,10 @@ for p in beszel agent; do
     *) NEW_PROFILES="${NEW_PROFILES:+${NEW_PROFILES},}$p" ;;
   esac
 done
+umask 077
+case "$KEY" in
+  *$'\n'*|*$'\r'*|*'"'*|*'\\'*) echo "Error: Invalid characters in Beszel public key."; exit 1 ;;
+esac
 grep -v '^BESZEL_KEY=' .env | grep -v '^COMPOSE_PROFILES=' > .env.tmp || true
 mv .env.tmp .env
 printf 'BESZEL_KEY="%s"\nCOMPOSE_PROFILES=%s\n' "$KEY" "$NEW_PROFILES" >> .env
@@ -361,7 +376,14 @@ fi
 
 # Fix directory ownership back to normal user
 if [ "$TARGET_USER" != "root" ]; then
-  sudo chown -R "${TARGET_USER}:${TARGET_USER}" "$INSTALL_DIR"
+  sudo chown "${TARGET_USER}:${TARGET_USER}" "$INSTALL_DIR"
+  for item in "${INSTALL_DIR}"/*; do
+    [ "$(basename "$item")" = "data" ] && continue
+    sudo chown -R "${TARGET_USER}:${TARGET_USER}" "$item" 2>/dev/null || true
+  done
+  sudo chown "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/data" 2>/dev/null || true
+  sudo chgrp "$WORKSPACE_GROUP_GID" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+  sudo chmod 2775 "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
 fi
 
 log "11/11 Validating Caddyfile and starting stack (Caddy + Sokkan)"

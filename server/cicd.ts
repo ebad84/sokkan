@@ -1,16 +1,23 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { decryptSecret } from './crypto.ts';
+import { StringDecoder } from 'node:string_decoder';
+import YAML from 'yaml';
+import { decryptSecret, generateId, tryDecryptSecret } from './crypto.ts';
 import { getCaddyContainerName, syncProjectsToCaddyfile } from './caddy.ts';
 import {
   db,
+  getDataDir,
   getResourcePrivateNetworks,
   getWorkspacesDir,
+  pruneOldRecords,
   type DeploymentRow,
   type ProjectRow,
 } from './db.ts';
+import { buildSafeChildEnv } from './safeEnv.ts';
+import { ensureWorkspaceGroupDir, resolveWorkspaceGroupGid, workspaceGroupArgs } from './workspaceGroup.ts';
 import {
   connectContainerToNetwork,
   ensureDockerNetwork,
@@ -30,7 +37,7 @@ import { createNodeBuildFiles } from './nodeBuild.ts';
 import { validateContainerCommand } from './containerCommand.ts';
 import { projectResourceArgs } from './resourceLimits.ts';
 import { deploymentTimeoutSignal, getDeploymentTimeoutMinutes } from './deploymentTimeout.ts';
-import { prepareFreshCloneWorkspace } from './workspaceSafety.ts';
+import { assertRealPathInside, prepareFreshCloneWorkspace } from './workspaceSafety.ts';
 import { safeGitUpdateArgs } from './gitUpdate.ts';
 import { dockerCapture, prepareComposeIngress, verifyComposeIngress } from './composeDeploymentIngress.ts';
 
@@ -42,8 +49,23 @@ export interface DeployProgressEvent {
 }
 
 export const deployLogBus = new EventEmitter();
+deployLogBus.setMaxListeners(100);
 const activeBuilds = new Set<string>();
 let queueRunning = false;
+let pollingInFlight = false;
+
+export function hasActiveBuild(projectId?: string): boolean {
+  if (projectId) {
+    if (activeBuilds.has(projectId)) return true;
+    return Boolean(
+      db.prepare("SELECT 1 FROM deployments WHERE project_id = ? AND status = 'building'").get(projectId),
+    );
+  }
+  if (activeBuilds.size > 0) return true;
+  return Boolean(
+    db.prepare("SELECT 1 FROM deployments WHERE status = 'building'").get(),
+  );
+}
 const progressState = new Map<
   string,
   { step: string; label: string; percent: number; lastLine: string; lastFlushMs: number }
@@ -188,17 +210,35 @@ function rewriteGhcrImageToMirror(imageRef: string, mirrorHost: string): string 
   return imageRef.replace(/^ghcr\.io\//i, `${mirrorHost}/`);
 }
 
+export function rewriteComposeGhcrImagesYaml(rawYaml: string, mirrorHost: string): { yaml: string; changed: boolean } {
+  const doc = YAML.parseDocument(rawYaml);
+  const services = doc.get('services');
+  let changed = false;
+  if (YAML.isMap(services)) {
+    for (const pair of services.items) {
+      const svc = pair.value;
+      if (!YAML.isMap(svc)) continue;
+      const imageVal = svc.get('image');
+      if (typeof imageVal === 'string' && /^ghcr\.io\//i.test(imageVal.trim())) {
+        svc.set('image', rewriteGhcrImageToMirror(imageVal.trim(), mirrorHost));
+        changed = true;
+      }
+    }
+  }
+  return { yaml: changed ? doc.toString() : rawYaml, changed };
+}
+
 function createMirroredComposeFile(
   workspaceDir: string,
   composeRelPath: string,
   mirrorHost: string,
 ): { filePath: string; changed: boolean } {
-  const fullPath = path.join(workspaceDir, composeRelPath);
+  const fullPath = assertRealPathInside(workspaceDir, composeRelPath, { mustExist: true });
   const raw = fs.readFileSync(fullPath, 'utf8');
-  const rewritten = raw.replace(/(?<=[\s"'=:]|^)ghcr\.io\//gim, `${mirrorHost}/`);
+  const { yaml: rewritten, changed } = rewriteComposeGhcrImagesYaml(raw, mirrorHost);
   const mirrorRel = '.sokkan-ghcr-mirror.compose.yml';
   fs.writeFileSync(path.join(workspaceDir, mirrorRel), rewritten, { mode: 0o600 });
-  return { filePath: mirrorRel, changed: rewritten !== raw };
+  return { filePath: mirrorRel, changed };
 }
 
 function sanitizeSlug(slug: string): string {
@@ -232,6 +272,10 @@ export function cleanupProjectWorkspace(slug: string): void {
     if (fs.existsSync(workspaceDir)) {
       fs.rmSync(workspaceDir, { recursive: true, force: true });
     }
+    const extEnv = path.join(getDataDir(), 'project-envs', `${sanitizeSlug(slug)}.env`);
+    if (fs.existsSync(extEnv)) {
+      fs.unlinkSync(extEnv);
+    }
   } catch {
     // Ignore cleanup errors for non-existent or invalid workspace paths
   }
@@ -243,11 +287,9 @@ function resolveConfinedBuildFile(
   fallbackFile: string,
 ): string {
   const relRaw = (requestedPath || fallbackFile).trim().replace(/^\/+/, '');
-  const resolved = path.resolve(workspaceDir, relRaw || fallbackFile);
-  if (!resolved.startsWith(workspaceDir + path.sep)) {
-    throw new Error('مسیر فایل ساخت (Dockerfile/Compose) خارج از فضای کاری مجاز پروژه است.');
-  }
-  return path.relative(workspaceDir, resolved);
+  const confined = assertRealPathInside(workspaceDir, relRaw || fallbackFile);
+  const realBase = fs.realpathSync(workspaceDir);
+  return path.relative(realBase, confined);
 }
 
 function scrubSecrets(text: string, secrets: string[]): string {
@@ -264,15 +306,84 @@ function scrubSecrets(text: string, secrets: string[]): string {
   return out;
 }
 
+const MAX_DEPLOY_LOG_BYTES = 2 * 1024 * 1024;
+const LOG_FLUSH_INTERVAL_MS = 500;
+const logBuffers = new Map<string, { pending: string; totalBytes: number; truncated: boolean; timer: NodeJS.Timeout | null }>();
+
+function flushDeployLogBuffer(deploymentId: string): void {
+  const buf = logBuffers.get(deploymentId);
+  if (!buf) return;
+  if (buf.timer) {
+    clearTimeout(buf.timer);
+    buf.timer = null;
+  }
+  if (!buf.pending) return;
+  const chunk = buf.pending;
+  buf.pending = '';
+  try {
+    db.prepare('UPDATE deployments SET logs = logs || ? WHERE id = ?').run(chunk, deploymentId);
+  } catch (err) {
+    console.warn('[cicd] failed to flush deploy logs:', err instanceof Error ? err.message : err);
+  }
+}
+
+function finalizeDeployLogBuffer(deploymentId: string): void {
+  flushDeployLogBuffer(deploymentId);
+  logBuffers.delete(deploymentId);
+}
+
 function appendDeployLog(deploymentId: string, line: string, secretsToMask: string[] = []): void {
   const safeLine = secretsToMask.length > 0 ? scrubSecrets(line, secretsToMask) : line;
   const trimmed = safeLine.trim();
+  let buf = logBuffers.get(deploymentId);
+  if (!buf) {
+    buf = { pending: '', totalBytes: 0, truncated: false, timer: null };
+    logBuffers.set(deploymentId, buf);
+  }
+  if (buf.totalBytes >= MAX_DEPLOY_LOG_BYTES) {
+    if (!buf.truncated) {
+      buf.truncated = true;
+      const notice = `[${new Date().toISOString().slice(11, 19)}] ... (حجم لاگ به سقف ۲ مگابایت رسید و ادامه خلاصه شد)\n`;
+      buf.pending += notice;
+      deployLogBus.emit(`log:${deploymentId}`, notice);
+      flushDeployLogBuffer(deploymentId);
+    }
+    return;
+  }
   const stamped = `[${new Date().toISOString().slice(11, 19)}] ${safeLine}\n`;
-  db.prepare('UPDATE deployments SET logs = logs || ? WHERE id = ?').run(stamped, deploymentId);
+  buf.totalBytes += Buffer.byteLength(stamped, 'utf8');
+  buf.pending += stamped;
+  if (!buf.timer) {
+    buf.timer = setTimeout(() => flushDeployLogBuffer(deploymentId), LOG_FLUSH_INTERVAL_MS);
+    buf.timer.unref?.();
+  }
   deployLogBus.emit(`log:${deploymentId}`, stamped);
   if (trimmed) {
     inferProgressFromLogLine(deploymentId, trimmed);
   }
+}
+
+function attachLineStream(
+  stream: NodeJS.ReadableStream,
+  deploymentId: string,
+  secretsToMask: string[],
+): () => void {
+  const decoder = new StringDecoder('utf8');
+  let remainder = '';
+  const flushLine = (line: string) => {
+    if (line.trim()) appendDeployLog(deploymentId, line, secretsToMask);
+  };
+  stream.on('data', (chunk: Buffer) => {
+    remainder += decoder.write(chunk);
+    const lines = remainder.split(/\r?\n/);
+    remainder = lines.pop() ?? '';
+    for (const l of lines) flushLine(l);
+  });
+  return () => {
+    remainder += decoder.end();
+    if (remainder.trim()) flushLine(remainder);
+    remainder = '';
+  };
 }
 
 export function runCommandSafe(
@@ -291,31 +402,26 @@ export function runCommandSafe(
       shell: false,
       // Changes apply to commands started after saving the setting.
       signal,
-      env: {
-        ...process.env,
+      env: buildSafeChildEnv({
         DOCKER_BUILDKIT: '1',
         COMPOSE_DOCKER_CLI_BUILD: '1',
         ...(extraEnv ?? {}),
-        GIT_TERMINAL_PROMPT: '0',
-      },
+      }),
     });
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      for (const l of text.split(/\r?\n/)) {
-        if (l.trim()) appendDeployLog(deploymentId, l, secretsToMask);
-      }
-    });
+    const flushOut = attachLineStream(child.stdout, deploymentId, secretsToMask);
+    const flushErr = attachLineStream(child.stderr, deploymentId, secretsToMask);
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      for (const l of text.split(/\r?\n/)) {
-        if (l.trim()) appendDeployLog(deploymentId, l, secretsToMask);
-      }
+    child.on('error', (err) => {
+      flushOut();
+      flushErr();
+      reject(signal?.aborted ? new Error(`مهلت ${minutes} دقیقه‌ای اجرای دستور به پایان رسید.`) : err);
     });
-
-    child.on('error', (err) => reject(signal?.aborted ? new Error(`مهلت ${minutes} دقیقه‌ای اجرای دستور به پایان رسید.`) : err));
-    child.on('close', (code) => resolve(code ?? 1));
+    child.on('close', (code) => {
+      flushOut();
+      flushErr();
+      resolve(code ?? 1);
+    });
   });
 }
 
@@ -327,11 +433,27 @@ function validateDockerImageRef(ref: string): string {
   return trimmed;
 }
 
+function createTempDockerConfigDir(): { dir: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sokkan-docker-cfg-'));
+  fs.chmodSync(dir, 0o700);
+  return {
+    dir,
+    cleanup: () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    },
+  };
+}
+
 function dockerLoginGhcr(
   username: string,
   token: string,
   cwd: string,
   deploymentId: string,
+  dockerConfigDir: string,
   secretsToMask: string[] = [],
 ): Promise<number> {
   const minutes = getDeploymentTimeoutMinutes();
@@ -341,29 +463,54 @@ function dockerLoginGhcr(
       cwd,
       shell: false,
       signal,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: buildSafeChildEnv({ DOCKER_CONFIG: dockerConfigDir }),
     });
-    child.stdout.on('data', (chunk: Buffer) => {
-      for (const l of chunk.toString('utf8').split(/\r?\n/)) {
-        if (l.trim()) appendDeployLog(deploymentId, l, secretsToMask);
-      }
+    const flushOut = attachLineStream(child.stdout, deploymentId, secretsToMask);
+    const flushErr = attachLineStream(child.stderr, deploymentId, secretsToMask);
+    child.on('error', (err) => {
+      flushOut();
+      flushErr();
+      reject(signal?.aborted ? new Error(`مهلت ${minutes} دقیقه‌ای ورود به رجیستری به پایان رسید.`) : err);
     });
-    child.stderr.on('data', (chunk: Buffer) => {
-      for (const l of chunk.toString('utf8').split(/\r?\n/)) {
-        if (l.trim()) appendDeployLog(deploymentId, l, secretsToMask);
-      }
+    child.on('close', (code) => {
+      flushOut();
+      flushErr();
+      resolve(code ?? 1);
     });
-    child.on('error', (err) => reject(signal?.aborted ? new Error(`مهلت ${minutes} دقیقه‌ای ورود به رجیستری به پایان رسید.`) : err));
-    child.on('close', (code) => resolve(code ?? 1));
     child.stdin.write(token + '\n');
     child.stdin.end();
   });
 }
 
-function buildGitAuthArgs(token: string): string[] {
-  if (!token) return [];
+function buildGitAuthEnv(token: string): Record<string, string> {
+  if (!token) return {};
   const basic = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
-  return ['-c', `http.extraheader=AUTHORIZATION: basic ${basic}`];
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.extraheader',
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
+
+function getProjectEnvFilePath(slug: string): string {
+  const safeSlug = sanitizeSlug(slug);
+  const envDir = path.join(getDataDir(), 'project-envs');
+  if (!fs.existsSync(envDir)) {
+    fs.mkdirSync(envDir, { recursive: true, mode: 0o700 });
+  }
+  return path.join(envDir, `${safeSlug}.env`);
+}
+
+function formatEnvFileContent(entries: Array<[string, string]>): string {
+  return (
+    entries
+      .map(([k, v]) => {
+        const raw = String(v ?? '').replace(/\0/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        // Docker --env-file treats literal newlines as record separators; escape them cleanly.
+        return `${k}=${raw.replace(/\n/g, '\\n')}`;
+      })
+      .join('\n') + '\n'
+  );
 }
 
 function parseEnvVarsJson(raw: string): Record<string, string> {
@@ -388,23 +535,40 @@ export async function triggerDeployment(
     throw new Error('پروژه پیدا نشد.');
   }
 
-  if (activeBuilds.has(project.id) || db.prepare("SELECT 1 FROM deployments WHERE project_id = ? AND status = 'building'").get(project.id)) {
+  const existingBuilding = db.prepare("SELECT id, current_step FROM deployments WHERE project_id = ? AND status = 'building'").all(project.id) as Array<{ id: string; current_step: string }>;
+  const hasQueuedAlready = existingBuilding.some((d) => d.current_step === 'queued');
+  if (triggerType === 'webhook' && hasQueuedAlready) {
+    // Deduplicate follow-up webhook queue entries for the same project
+    const existing = db.prepare("SELECT * FROM deployments WHERE project_id = ? AND status = 'building' AND current_step = 'queued' ORDER BY started_at DESC LIMIT 1").get(project.id) as DeploymentRow | undefined;
+    if (existing) return existing;
+  }
+  if (triggerType !== 'webhook' && (activeBuilds.has(project.id) || existingBuilding.length > 0)) {
     throw new Error('یک فرآیند بیلد و دیپلوی برای این پروژه هم‌اکنون در حال اجرا است.');
   }
+  if (triggerType === 'webhook' && existingBuilding.length > 0 && !activeBuilds.has(project.id) && hasQueuedAlready) {
+    throw new Error('یک فرآیند بیلد و دیپلوی برای این پروژه هم‌اکنون در صف است.');
+  }
 
+  let parsedRunArgs: string[] = [];
+  try {
+    parsedRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
+  } catch {
+    throw new Error('تنظیمات docker_run_args_json پروژه نامعتبر است.');
+  }
   const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
-  if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
+  if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || parsedRunArgs.length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
     throw new Error('استقرار Compose یا گزینه‌های سفارشی Docker نیازمند مدیر فعال است.');
   }
   // Acquire before any await: simultaneous webhooks must not race.
-  activeBuilds.add(project.id);
+  const lockedNow = !activeBuilds.has(project.id);
+  if (lockedNow) activeBuilds.add(project.id);
   try {
   const dockerUp = await isDockerAvailable();
   const gitUp = await isGitAvailable();
   if (!dockerUp || !gitUp) throw new Error('دیپلوی واقعی نیازمند دسترسی به Docker و Git است.');
   const executionMode = 'vps' as const;
 
-  const deploymentId = `dep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const deploymentId = generateId('dep');
   const now = new Date().toISOString();
 
   db.transaction(() => {
@@ -430,11 +594,11 @@ export async function triggerDeployment(
   })();
 
   // A single in-process worker drains the persisted SQLite queue; no extra service.
-  activeBuilds.delete(project.id);
+  if (lockedNow) activeBuilds.delete(project.id);
   void pumpDeployQueue();
   return db.prepare('SELECT * FROM deployments WHERE id = ?').get(deploymentId) as DeploymentRow;
   } catch (err) {
-    activeBuilds.delete(project.id);
+    if (lockedNow) activeBuilds.delete(project.id);
     throw err;
   }
 }
@@ -457,7 +621,18 @@ async function pumpDeployQueue(): Promise<void> {
       // Re-check authorization at execution, including queued jobs surviving restarts.
       const admin = job.requested_by_admin_id && db.prepare("SELECT 1 FROM users WHERE id = ? AND role = 'admin' AND is_active = 1").get(job.requested_by_admin_id);
       const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
-      if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || validateContainerCommand(JSON.parse(project.docker_run_args_json)).length > 0) && !admin && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
+      let jobRunArgs: string[] = [];
+      try {
+        jobRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
+      } catch {
+        const message = 'تنظیمات docker_run_args_json پروژه نامعتبر است.';
+        db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
+          .run(new Date().toISOString(), message, message, job.id);
+        db.prepare("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?").run(new Date().toISOString(), project.id);
+        deployLogBus.emit(`done:${job.id}`, 'failed');
+        continue;
+      }
+      if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || jobRunArgs.length > 0) && !admin && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
         const message = 'دسترسی لازم برای استقرار Compose دیگر معتبر نیست.';
         db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
           .run(new Date().toISOString(), message, message, job.id);
@@ -477,8 +652,14 @@ async function pumpDeployQueue(): Promise<void> {
         db.prepare("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?").run(new Date().toISOString(), project.id);
         deployLogBus.emit(`done:${job.id}`, 'failed');
       } finally {
+        finalizeDeployLogBuffer(job.id);
         activeBuilds.delete(project.id);
         progressState.delete(job.id);
+        try {
+          pruneOldRecords();
+        } catch {
+          // Non-fatal maintenance
+        }
       }
     }
   } finally {
@@ -492,9 +673,28 @@ async function executePipeline(
   executionMode: 'vps' | 'sandbox',
   adminInitiated: boolean,
 ): Promise<void> {
-  const manualPat = decryptSecret(project.github_token_enc);
+  let manualPat = '';
+  let envMap: Record<string, string> = {};
+  let latestCommitShaForFailure = '';
+  let secretsToMask: string[] = [];
+  const tempDockerCfg = createTempDockerConfigDir();
+  const dockerConfigEnv = { DOCKER_CONFIG: tempDockerCfg.dir };
+  try {
+    manualPat = decryptSecret(project.github_token_enc);
+    envMap = parseEnvVarsJson(decryptSecret(project.env_vars_enc));
+  } catch (decErr) {
+    tempDockerCfg.cleanup();
+    const msg = decErr instanceof Error ? decErr.message : 'خطا در رمزگشایی اسرار پروژه.';
+    appendDeployLog(deploymentId, `خطا: ${msg}`);
+    flushDeployLogBuffer(deploymentId);
+    const doneAt = new Date().toISOString();
+    setDeployProgress(deploymentId, 'failed', 'خطای رمزگشایی اسرار', 0);
+    db.prepare("UPDATE deployments SET status = 'failed', finished_at = ? WHERE id = ?").run(doneAt, deploymentId);
+    db.prepare("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?").run(doneAt, project.id);
+    deployLogBus.emit(`done:${deploymentId}`, 'failed');
+    return;
+  }
   let token = manualPat;
-  const envMap = parseEnvVarsJson(decryptSecret(project.env_vars_enc));
 
   try {
     // Validate limits before touching an existing container.
@@ -521,6 +721,7 @@ async function executePipeline(
     appendDeployLog(deploymentId, `بررسی آخرین کامیت در شاخه ${branch} از گیتهاب...`);
     const latestCommit = await fetchLatestGitHubCommit(canonicalUrl, branch, token);
     if (latestCommit) {
+      if (latestCommit.sha) latestCommitShaForFailure = latestCommit.sha;
       db.prepare('UPDATE deployments SET commit_sha = ?, commit_message = ? WHERE id = ?').run(
         latestCommit.sha,
         latestCommit.message,
@@ -533,111 +734,41 @@ async function executePipeline(
     }
 
     if (executionMode === 'sandbox') {
-      appendDeployLog(
-        deploymentId,
-        'حالت پیش‌نمایش (سوکت داکر روی این محیط متصل نیست) — بررسی واقعی ساختار مخزن از گیتهاب...',
-      );
-      const inspection = await inspectGitHubRepo(canonicalUrl, branch, token);
-      appendDeployLog(
-        deploymentId,
-        `فایل ساخت تشخیص‌داده‌شده: ${inspection.detectedBuildMode} (${inspection.detectedBuildFile})`,
-      );
-      appendDeployLog(
-        deploymentId,
-        `پورت‌های شناسایی‌شده: ${inspection.detectedPorts.join(', ')} | پورت انتخابی سرویس: ${project.container_port}`,
-      );
-      const privateNets = getResourcePrivateNetworks('project', project.id, project.private_network_id);
-      const defaultNet = process.env.DOCKER_NETWORK?.trim() || 'web';
-      const targetNetNames =
-        privateNets.length > 0 ? privateNets.map((n) => n.docker_name) : [defaultNet];
-      const containerName = `sokkan-${project.slug}`;
-      if (deployStrategy === 'github_actions') {
-        const useMirror = project.use_ghcr_mirror === 1 || Boolean(process.env.GHCR_MIRROR?.trim());
-        const mirrorHost = getConfiguredGhcrMirror();
-        setDeployProgress(
-          deploymentId,
-          'build',
-          useMirror ? `دریافت ایمیج آماده از میرور شکن (${mirrorHost})...` : 'دریافت ایمیج‌های آماده از GHCR...',
-          35,
-        );
-        if (project.build_mode === 'compose') {
-          const cf = project.actions_compose_file.trim() || 'docker-compose.ghcr.yml';
-          appendDeployLog(
-            deploymentId,
-            `حالت GitHub Actions (Compose${useMirror ? ` · میرور شکن ${mirrorHost}` : ''}) — دستور معادل روی VPS: docker compose -f ${cf} pull && docker compose -f ${cf} up -d --no-build`,
-          );
-        } else {
-          const rawImg =
-            project.ghcr_image.trim() || `ghcr.io/${owner.toLowerCase()}/${repo.toLowerCase()}:latest`;
-          const img = useMirror ? rewriteGhcrImageToMirror(rawImg, mirrorHost) : rawImg;
-          appendDeployLog(
-            deploymentId,
-            `حالت GitHub Actions (GHCR${useMirror ? ` · میرور شکن` : ''}) — دستور معادل روی VPS: docker pull ${img} && docker run -d --name ${containerName} --network ${targetNetNames[0]} ${img}`,
-          );
-        }
-      } else if (project.build_mode === 'compose') {
-        appendDeployLog(
-          deploymentId,
-          `دستور معادل روی VPS (BuildKit): docker compose -f ${project.build_file_path} up -d --build (شبکه: ${targetNetNames.join(', ')})`,
-        );
-      } else {
-        if (project.build_mode === 'nodejs') appendDeployLog(deploymentId, 'پیش‌نمایش حالت Node.js: دستور بیلد واقعاً اجرا نشده است.');
-        appendDeployLog(
-          deploymentId,
-          `دستور معادل روی VPS (BuildKit): docker build -t ${containerName}:latest -f ${project.build_mode === 'nodejs' ? '<generated Dockerfile>' : project.build_file_path} ${project.dockerfile_context}`,
-        );
-        appendDeployLog(
-          deploymentId,
-          `دستور اجرا روی شبکه ${targetNetNames[0]}: docker run -d --name ${containerName} --network ${targetNetNames[0]} --network-alias ${project.slug} --restart unless-stopped ${containerName}:latest`,
-        );
-      }
-
-      if (project.caddy_enabled === 1 && project.domain.trim()) {
-        appendDeployLog(deploymentId, `به‌روزرسانی مسیر دامنه ${project.domain} در Caddyfile...`);
-        await syncProjectsToCaddyfile(`همگام‌سازی مسیر پس از بررسی ${project.slug}`);
-      }
-
-      const doneAt = new Date().toISOString();
-      db.prepare(
-        'UPDATE deployments SET status = ?, finished_at = ? WHERE id = ?',
-      ).run('success', doneAt, deploymentId);
-      db.prepare(
-        `UPDATE projects SET status = 'running', last_commit_sha = COALESCE(?, last_commit_sha),
-         last_commit_msg = COALESCE(?, last_commit_msg), last_deployed_at = ?, updated_at = ? WHERE id = ?`,
-      ).run(
-        latestCommit?.sha ?? project.last_commit_sha,
-        latestCommit?.message ?? project.last_commit_msg,
-        doneAt,
-        doneAt,
-        project.id,
-      );
-      setDeployProgress(deploymentId, 'done', 'دیپلوی با موفقیت انجام شد', 100);
-      appendDeployLog(deploymentId, 'پیش‌نمایش پایپ‌لاین با موفقیت کامل شد.');
-      deployLogBus.emit(`done:${deploymentId}`, 'success');
-      return;
+      throw new Error('اجرای پیش‌نمایش (sandbox) غیرفعال است؛ دیپلوی نیازمند Docker و Git است.');
     }
 
     // Real VPS Execution Mode
     const workspaceDir = resolveProjectWorkspace(project.slug);
-    const gitAuthArgs = buildGitAuthArgs(token);
-    const secretsToMask = token ? [token, Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64')] : [];
+    const gitAuthEnv = buildGitAuthEnv(token);
+    secretsToMask = token ? [token, Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64')] : [];
+    const captureCheckedOutSha = async (): Promise<string> => {
+      return await new Promise<string>((resolve) => {
+        const child = spawn('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir, shell: false, env: buildSafeChildEnv() });
+        let out = '';
+        child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
+        child.on('close', (code) => resolve(code === 0 ? out.trim() : ''));
+        child.on('error', () => resolve(''));
+      });
+    };
 
     setDeployProgress(deploymentId, 'git', `دریافت سورس‌کد از شاخه ${branch}...`, 15);
     if (!fs.existsSync(path.join(workspaceDir, '.git'))) {
       appendDeployLog(deploymentId, `کلون کردن مخزن در ${workspaceDir}...`, secretsToMask);
       prepareFreshCloneWorkspace(workspaceDir);
+      ensureWorkspaceGroupDir(workspaceDir);
       const cloneCode = await runCommandSafe(
         'git',
-        [...gitAuthArgs, 'clone', '--branch', branch, '--single-branch', canonicalUrl, '.'],
+        ['clone', '--branch', branch, '--single-branch', canonicalUrl, '.'],
         workspaceDir,
         deploymentId,
-        undefined,
+        gitAuthEnv,
         secretsToMask,
       );
       if (cloneCode !== 0) {
         throw new Error(`عملیات git clone با کد ${cloneCode} متوقف شد.`);
       }
     } else {
+      ensureWorkspaceGroupDir(workspaceDir);
       appendDeployLog(deploymentId, `دریافت آپدیت‌های جدید از شاخه ${branch}...`, secretsToMask);
       // Ensure origin URL stays tokenless on disk (.git/config)
       await runCommandSafe(
@@ -650,42 +781,86 @@ async function executePipeline(
       );
       const fetchCode = await runCommandSafe(
         'git',
-        [...gitAuthArgs, 'fetch', 'origin', branch],
+        ['fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
         workspaceDir,
         deploymentId,
-        undefined,
+        gitAuthEnv,
         secretsToMask,
       );
       if (fetchCode !== 0) {
         throw new Error(`عملیات git fetch با کد ${fetchCode} ناموفق بود.`);
       }
-      const resetCode = await runCommandSafe(
-        'git',
-        safeGitUpdateArgs,
-        workspaceDir,
-        deploymentId,
-        undefined,
-        secretsToMask,
-      );
-      if (resetCode !== 0) {
-        throw new Error(`به‌روزرسانی امن فایل‌های کاری با کد ${resetCode} ناموفق بود؛ تغییرات محلی یا تاریخچه شاخه را بررسی کنید.`);
+      // Switch branch cleanly when target branch changed
+      const currentBranch = await new Promise<string>((resolve) => {
+        const child = spawn('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: workspaceDir, shell: false, env: buildSafeChildEnv() });
+        let out = '';
+        child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
+        child.on('close', (code) => resolve(code === 0 ? out.trim() : ''));
+        child.on('error', () => resolve(''));
+      });
+      if (currentBranch && currentBranch !== branch) {
+        appendDeployLog(deploymentId, `تغییر شاخه کاری از ${currentBranch} به ${branch}...`, secretsToMask);
+        const coCode = await runCommandSafe(
+          'git',
+          ['checkout', '-B', branch, `origin/${branch}`],
+          workspaceDir,
+          deploymentId,
+          undefined,
+          secretsToMask,
+        );
+        if (coCode !== 0) {
+          throw new Error(`تغییر شاخه به ${branch} ناموفق بود (کد ${coCode}).`);
+        }
+      } else {
+        // Point FETCH_HEAD at the fetched branch before safe fast-forward merge
+        await runCommandSafe(
+          'git',
+          ['fetch', 'origin', branch],
+          workspaceDir,
+          deploymentId,
+          gitAuthEnv,
+          secretsToMask,
+        );
+        const resetCode = await runCommandSafe(
+          'git',
+          safeGitUpdateArgs,
+          workspaceDir,
+          deploymentId,
+          undefined,
+          secretsToMask,
+        );
+        if (resetCode !== 0) {
+          throw new Error(`به‌روزرسانی امن فایل‌های کاری با کد ${resetCode} ناموفق بود؛ تغییرات محلی یا تاریخچه شاخه (force-push) را بررسی کنید.`);
+        }
       }
     }
 
-    setDeployProgress(deploymentId, 'env', 'آماده‌سازی متغیرهای محیطی و شبکه داکر...', 22);
-    // Write project .env file securely inside workspace without literal JSON quotes (Docker --env-file does not unquote values)
-    const envFilePath = path.join(workspaceDir, '.env');
-    const validEnvEntries = Object.entries(envMap).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
-    if (validEnvEntries.length > 0) {
-      const envLines = validEnvEntries
-        .map(([k, v]) => `${k}=${String(v).replace(/[\r\n]+/g, ' ')}`)
-        .join('\n');
-      fs.writeFileSync(envFilePath, envLines + '\n', { mode: 0o600 });
-      appendDeployLog(deploymentId, `فایل متغیرهای محیطی (.env) با ${validEnvEntries.length} متغیر در فضای کاری نوشته شد.`);
-    } else if (fs.existsSync(envFilePath)) {
-      appendDeployLog(deploymentId, 'از فایل .env موجود در فضای کاری/مخزن استفاده می‌شود.');
+    const checkedOutSha = await captureCheckedOutSha();
+    if (checkedOutSha) {
+      latestCommitShaForFailure = checkedOutSha;
+      db.prepare('UPDATE deployments SET commit_sha = ? WHERE id = ?').run(checkedOutSha, deploymentId);
     }
-    const composeEnvFileArgs = fs.existsSync(envFilePath) ? ['--env-file', envFilePath] : [];
+
+    setDeployProgress(deploymentId, 'env', 'آماده‌سازی متغیرهای محیطی و شبکه داکر...', 22);
+    // Keep project .env outside workspaceDir so docker build contexts never bake secrets into image layers.
+    const externalEnvFilePath = getProjectEnvFilePath(project.slug);
+    const validEnvEntries = Object.entries(envMap).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
+    let activeEnvFilePath: string | null = null;
+    if (validEnvEntries.length > 0) {
+      fs.writeFileSync(externalEnvFilePath, formatEnvFileContent(validEnvEntries), { mode: 0o600 });
+      activeEnvFilePath = externalEnvFilePath;
+      appendDeployLog(deploymentId, `فایل متغیرهای محیطی با ${validEnvEntries.length} متغیر در مسیر امن خارج از فضای ساخت نوشته شد.`);
+    } else {
+      if (fs.existsSync(externalEnvFilePath)) {
+        fs.unlinkSync(externalEnvFilePath);
+      }
+      const repoEnvPath = path.join(workspaceDir, '.env');
+      if (fs.existsSync(repoEnvPath)) {
+        activeEnvFilePath = repoEnvPath;
+        appendDeployLog(deploymentId, 'از فایل .env موجود در فضای کاری/مخزن استفاده می‌شود.');
+      }
+    }
+    const composeEnvFileArgs = activeEnvFilePath ? ['--env-file', activeEnvFilePath] : [];
 
     const privateNets = getResourcePrivateNetworks('project', project.id, project.private_network_id);
     const fallbackNetwork = process.env.DOCKER_NETWORK?.trim() || 'web';
@@ -708,11 +883,19 @@ async function executePipeline(
     const runCompose = async (composeFile: string, upFlags: string[], composeEnv?: Record<string, string>) => {
       const baseArgs = ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', composeFile];
       const shouldRoute = project.caddy_enabled === 1 && Boolean(project.domain.trim());
-      const capture = dockerCapture(workspaceDir, composeEnv, getDeploymentTimeoutMinutes() * 60_000);
+      const mergedComposeEnv = { ...dockerConfigEnv, ...(composeEnv ?? {}) };
+      const capture = dockerCapture(workspaceDir, mergedComposeEnv, getDeploymentTimeoutMinutes() * 60_000);
       let ingress: Awaited<ReturnType<typeof prepareComposeIngress>> | undefined;
       try {
         if (shouldRoute) {
-          ingress = await prepareComposeIngress(capture, baseArgs, project.compose_web_service, fallbackNetwork, containerName);
+          ingress = await prepareComposeIngress(
+            capture,
+            baseArgs,
+            project.compose_web_service,
+            fallbackNetwork,
+            containerName,
+            resolveWorkspaceGroupGid(),
+          );
           await ensureDockerNetwork(fallbackNetwork);
           const caddyName = getCaddyContainerName();
           await connectContainerToNetwork(caddyName, fallbackNetwork);
@@ -723,7 +906,7 @@ async function executePipeline(
           appendDeployLog(deploymentId, `سرویس وب Compose: ${ingress.service}؛ شبکه ${fallbackNetwork} و نام ${containerName}.`);
         }
         const effectiveArgs = ingress ? [...baseArgs, '-f', ingress.override] : baseArgs;
-        const code = await runCommandSafe('docker', [...effectiveArgs, 'up', ...upFlags], workspaceDir, deploymentId, composeEnv, secretsToMask);
+        const code = await runCommandSafe('docker', [...effectiveArgs, 'up', ...upFlags], workspaceDir, deploymentId, mergedComposeEnv, secretsToMask);
         if (code !== 0) throw new Error(`اجرای docker compose ناموفق بود (کد ${code}).`);
         if (ingress) {
           await verifyComposeIngress(capture, effectiveArgs, ingress);
@@ -734,8 +917,7 @@ async function executePipeline(
 
     if (deployStrategy === 'github_actions') {
       const mirrorHost = getConfiguredGhcrMirror();
-      const useMirrorExplicit =
-        project.use_ghcr_mirror === 1 || Boolean(process.env.GHCR_MIRROR?.trim());
+      const useMirrorExplicit = project.use_ghcr_mirror === 1;
 
       setDeployProgress(
         deploymentId,
@@ -762,6 +944,7 @@ async function executePipeline(
           token,
           workspaceDir,
           deploymentId,
+          tempDockerCfg.dir,
           secretsToMask,
         );
         if (loginCode !== 0) {
@@ -800,7 +983,7 @@ async function executePipeline(
               ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', activeComposeFile, 'pull'],
               workspaceDir,
               deploymentId,
-              composeEnv,
+              { ...dockerConfigEnv, ...composeEnv },
               secretsToMask,
             );
             if (pullCode !== 0) {
@@ -815,7 +998,7 @@ async function executePipeline(
               ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', composeFile, 'pull'],
               workspaceDir,
               deploymentId,
-              undefined,
+              dockerConfigEnv,
               secretsToMask,
             );
             if (pullCode !== 0) {
@@ -833,7 +1016,7 @@ async function executePipeline(
                   ['compose', '-p', containerName, ...composeEnvFileArgs, '-f', mirrored.filePath, 'pull'],
                   workspaceDir,
                   deploymentId,
-                  { GHCR_REGISTRY: mirrorHost },
+                  { ...dockerConfigEnv, GHCR_REGISTRY: mirrorHost },
                   secretsToMask,
                 );
                 if (mirrorPullCode !== 0) {
@@ -872,7 +1055,7 @@ async function executePipeline(
           ['pull', imageToRun],
           workspaceDir,
           deploymentId,
-          undefined,
+          dockerConfigEnv,
           secretsToMask,
         );
         if (pullCode !== 0) {
@@ -886,7 +1069,7 @@ async function executePipeline(
               ['pull', mirroredImageRef],
               workspaceDir,
               deploymentId,
-              undefined,
+              dockerConfigEnv,
               secretsToMask,
             );
             if (mirrorPullCode !== 0) {
@@ -924,10 +1107,10 @@ async function executePipeline(
           '--label',
           `sokkan.owner=${project.owner_user_id}`,
         ];
-        if (fs.existsSync(path.join(workspaceDir, '.env'))) {
-          runArgs.push('--env-file', path.join(workspaceDir, '.env'));
+        if (activeEnvFilePath && fs.existsSync(activeEnvFilePath)) {
+          runArgs.push('--env-file', activeEnvFilePath);
         }
-        runArgs.push(...resourceArgs, ...dockerRunArgs, imageToRun, ...containerCommand);
+        runArgs.push(...workspaceGroupArgs(), ...resourceArgs, ...dockerRunArgs, imageToRun, ...containerCommand);
 
         const runCode = await runCommandSafe('docker', runArgs, workspaceDir, deploymentId);
         if (runCode !== 0) {
@@ -951,13 +1134,7 @@ async function executePipeline(
     } else {
       const dockerfileRel = project.build_mode === 'nodejs' ? '' : resolveConfinedBuildFile(workspaceDir, project.build_file_path, 'Dockerfile');
       const contextRel = project.dockerfile_context?.trim() || '.';
-      const resolvedContext = path.resolve(workspaceDir, contextRel);
-      if (
-        resolvedContext !== workspaceDir &&
-        !resolvedContext.startsWith(workspaceDir + path.sep)
-      ) {
-        throw new Error('مسیر کانتکست بیلد خارج از فضای کاری پروژه است.');
-      }
+      assertRealPathInside(workspaceDir, contextRel, { allowRoot: true, mustExist: true });
 
       if (project.build_mode === 'nodejs' && contextRel !== '.') throw new Error('حالت Node.js فقط کانتکست ریشه پروژه را پشتیبانی می‌کند.');
       const imageTag = `${containerName}:latest`;
@@ -995,10 +1172,10 @@ async function executePipeline(
         '--label',
         `sokkan.owner=${project.owner_user_id}`,
       ];
-      if (fs.existsSync(path.join(workspaceDir, '.env'))) {
-        runArgs.push('--env-file', path.join(workspaceDir, '.env'));
+      if (activeEnvFilePath && fs.existsSync(activeEnvFilePath)) {
+        runArgs.push('--env-file', activeEnvFilePath);
       }
-      runArgs.push(...resourceArgs, ...dockerRunArgs, imageTag, ...containerCommand);
+      runArgs.push(...workspaceGroupArgs(), ...resourceArgs, ...dockerRunArgs, imageTag, ...containerCommand);
 
       const runCode = await runCommandSafe('docker', runArgs, workspaceDir, deploymentId);
       if (runCode !== 0) {
@@ -1009,6 +1186,9 @@ async function executePipeline(
         appendDeployLog(deploymentId, `اتصال کانتینر به شبکه خصوصی ${extraNet.name} (${extraNet.docker_name})...`);
         await connectContainerToNetwork(containerName, extraNet.docker_name, [project.slug]);
       }
+
+      // Clean up dangling image layers left behind by direct docker build (non-fatal)
+      await runCommandSafe('docker', ['image', 'prune', '-f'], workspaceDir, deploymentId).catch(() => 0);
     }
 
     if (project.caddy_enabled === 1 && project.domain.trim()) {
@@ -1024,11 +1204,13 @@ async function executePipeline(
       doneAt,
       deploymentId,
     );
+    const resolvedSuccessSha = checkedOutSha || latestCommit?.sha || project.last_commit_sha;
     db.prepare(
       `UPDATE projects SET status = 'running', last_commit_sha = COALESCE(?, last_commit_sha),
+       last_failed_commit_sha = '',
        last_commit_msg = COALESCE(?, last_commit_msg), last_deployed_at = ?, updated_at = ? WHERE id = ?`,
     ).run(
-      latestCommit?.sha ?? project.last_commit_sha,
+      resolvedSuccessSha,
       latestCommit?.message ?? project.last_commit_msg,
       doneAt,
       doneAt,
@@ -1036,11 +1218,16 @@ async function executePipeline(
     );
 
     appendDeployLog(deploymentId, 'دیپلوی با موفقیت به پایان رسید.');
+    flushDeployLogBuffer(deploymentId);
     deployLogBus.emit(`done:${deploymentId}`, 'success');
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'خطای ناشناخته در دیپلوی';
-    const errMsg = token ? scrubSecrets(rawMsg, [token]) : rawMsg;
-    appendDeployLog(deploymentId, `خطا: ${errMsg}`, token ? [token] : []);
+    const errSecrets = token
+      ? [token, Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64')]
+      : secretsToMask;
+    const errMsg = errSecrets.length > 0 ? scrubSecrets(rawMsg, errSecrets) : rawMsg;
+    appendDeployLog(deploymentId, `خطا: ${errMsg}`, errSecrets);
+    flushDeployLogBuffer(deploymentId);
     const doneAt = new Date().toISOString();
     const failedPercent = progressState.get(deploymentId)?.percent ?? 0;
     setDeployProgress(deploymentId, 'failed', 'دیپلوی با خطا متوقف شد', failedPercent);
@@ -1049,16 +1236,22 @@ async function executePipeline(
       doneAt,
       deploymentId,
     );
-    db.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?').run(
+    db.prepare("UPDATE projects SET status = ?, last_failed_commit_sha = COALESCE(NULLIF(?, ''), last_failed_commit_sha), updated_at = ? WHERE id = ?").run(
       'error',
+      latestCommitShaForFailure,
       doneAt,
       project.id,
     );
     deployLogBus.emit(`done:${deploymentId}`, 'failed');
+  } finally {
+    tempDockerCfg.cleanup();
   }
 }
 
 export async function runPollingCycle(): Promise<void> {
+  if (pollingInFlight) return;
+  pollingInFlight = true;
+  try {
   const projects = db
     .prepare('SELECT * FROM projects WHERE polling_interval_sec > 0')
     .all() as ProjectRow[];
@@ -1078,7 +1271,9 @@ export async function runPollingCycle(): Promise<void> {
     );
 
     try {
-      const manualPat = decryptSecret(project.github_token_enc);
+      const patDecrypted = tryDecryptSecret(project.github_token_enc);
+      if (patDecrypted.error) continue;
+      const manualPat = patDecrypted.value;
       const { owner } = parseGitHubRepoUrl(project.repo_url);
       const resolvedAuth = await resolveGitHubTokenForRepo(
         owner,
@@ -1091,7 +1286,13 @@ export async function runPollingCycle(): Promise<void> {
         project.branch,
         resolvedAuth.token,
       );
-      if (latest && latest.sha && project.last_commit_sha && latest.sha !== project.last_commit_sha) {
+      if (
+        latest &&
+        latest.sha &&
+        project.last_commit_sha &&
+        latest.sha !== project.last_commit_sha &&
+        latest.sha !== project.last_failed_commit_sha
+      ) {
         await triggerDeployment(project.id, 'polling');
       } else if (latest && latest.sha && !project.last_commit_sha) {
         db.prepare('UPDATE projects SET last_commit_sha = ?, last_commit_msg = ? WHERE id = ?').run(
@@ -1104,16 +1305,16 @@ export async function runPollingCycle(): Promise<void> {
       // Keep polling loop resilient on transient GitHub network errors
     }
   }
+  } finally {
+    pollingInFlight = false;
+  }
 }
 
 let schedulerStarted = false;
 
 export function getProjectWorkspaceEnvPath(slug: string): string | null {
   if (!/^[a-z0-9-]+$/.test(slug)) return null;
-  const workspacesRoot = path.resolve(getWorkspacesDir());
-  const workspaceDir = path.resolve(workspacesRoot, slug);
-  if (!workspaceDir.startsWith(workspacesRoot + path.sep)) return null;
-  return path.join(workspaceDir, '.env');
+  return getProjectEnvFilePath(slug);
 }
 
 export function syncWorkspaceEnvFile(
@@ -1123,15 +1324,10 @@ export function syncWorkspaceEnvFile(
 ): boolean {
   const envFilePath = getProjectWorkspaceEnvPath(slug);
   if (!envFilePath) return false;
-  const workspaceDir = path.dirname(envFilePath);
-  if (!fs.existsSync(workspaceDir)) return false;
 
   const validEntries = Object.entries(envMap).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
   if (validEntries.length > 0) {
-    const content =
-      validEntries.map(([k, v]) => `${k}=${String(v ?? '').replace(/[\r\n]+/g, ' ')}`).join('\n') +
-      '\n';
-    fs.writeFileSync(envFilePath, content, { mode: 0o600 });
+    fs.writeFileSync(envFilePath, formatEnvFileContent(validEntries), { mode: 0o600 });
     return true;
   }
   if (removeIfEmpty && fs.existsSync(envFilePath)) {

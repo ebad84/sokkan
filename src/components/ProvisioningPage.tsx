@@ -97,13 +97,13 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
     setBackupFeedback(null);
     setExporting(true);
     try {
-      const pass = exportPassphrase.trim();
-      if (pass && pass.length < 6) {
-        throw new Error('رمز رمزنگاری فایل پشتیبان باید حداقل ۶ کاراکتر باشد (یا برای خروجی بدون رمز آن را خالی بگذارید).');
+      const pass = exportPassphrase;
+      if (pass.length < 8) {
+        throw new Error('برای تهیه فایل پشتیبان امن، رمز عبور حداقل ۸ کاراکتری الزامی است.');
       }
       const data = await apiFetch<Record<string, unknown>>('/api/backup/export', {
         method: 'POST',
-        body: JSON.stringify({ passphrase: pass || undefined }),
+        body: JSON.stringify({ passphrase: pass }),
       });
       const dateStr = new Date().toISOString().slice(0, 10);
       const suffix = pass ? '-encrypted' : '-full';

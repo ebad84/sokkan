@@ -208,12 +208,15 @@ export function DeploymentDrawer({
   const [finishedAt, setFinishedAt] = useState<string | null>(null);
   const [error, setError] = useState('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const onDeploymentFinishedRef = useRef(onDeploymentFinished);
+  onDeploymentFinishedRef.current = onDeploymentFinished;
 
   const isBuilding = status === 'building';
   const nowMs = useLiveNow(Boolean(deploymentId) && isBuilding);
 
   useEffect(() => {
     if (!deploymentId) return;
+    let cancelled = false;
     setError('');
     setLogs('');
     setCurrentStep('git');
@@ -225,8 +228,8 @@ export function DeploymentDrawer({
     const init = async () => {
       try {
         const dep = await apiFetch<Deployment>(`/api/deployments/${encodeURIComponent(deploymentId)}`);
+        if (cancelled) return;
         setDeployment(dep);
-        setLogs(dep.logs);
         setStatus(dep.status);
         setStartedAt(dep.started_at);
         setFinishedAt(dep.finished_at);
@@ -244,6 +247,7 @@ export function DeploymentDrawer({
         if (dep.status === 'building') {
           stopStream = streamDeploymentLogs(deploymentId, {
             onInit: (initLogs, initStatus, meta) => {
+              if (cancelled) return;
               setLogs(initLogs);
               setStatus(initStatus);
               if (meta?.started_at) setStartedAt(meta.started_at);
@@ -253,14 +257,17 @@ export function DeploymentDrawer({
               if (meta?.progress_percent !== undefined) setProgressPercent(meta.progress_percent);
             },
             onChunk: (chunk) => {
+              if (cancelled) return;
               setLogs((prev) => prev + chunk);
             },
             onProgress: (prog) => {
+              if (cancelled) return;
               if (prog.current_step) setCurrentStep(prog.current_step);
               if (prog.current_step_label) setCurrentStepLabel(prog.current_step_label);
               if (prog.progress_percent !== undefined) setProgressPercent(prog.progress_percent);
             },
             onDone: (finalStatus, meta) => {
+              if (cancelled) return;
               setStatus(finalStatus);
               setFinishedAt(meta?.finished_at ?? new Date().toISOString());
               if (meta?.current_step) setCurrentStep(meta.current_step);
@@ -270,24 +277,36 @@ export function DeploymentDrawer({
               } else if (meta?.progress_percent !== undefined) {
                 setProgressPercent(meta.progress_percent);
               }
-              onDeploymentFinished();
+              onDeploymentFinishedRef.current();
             },
-            onError: (msg) => setError(msg),
+            onError: (msg) => {
+              if (!cancelled) setError(msg);
+            },
           });
+        } else {
+          setLogs(dep.logs);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'خطا در دریافت اطلاعات دیپلوی');
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'خطا در دریافت اطلاعات دیپلوی');
+        }
       }
     };
 
     void init();
     return () => {
+      cancelled = true;
       if (stopStream) stopStream();
     };
-  }, [deploymentId, onDeploymentFinished]);
+  }, [deploymentId]);
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = logEndRef.current?.parentElement;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 120) {
+      logEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
   }, [logs]);
 
   if (!deploymentId) return null;
@@ -551,7 +570,7 @@ export function ProjectsPage({
   const [privateNetworkId, setPrivateNetworkId] = useState('');
   const [caddyEnabled, setCaddyEnabled] = useState(true);
   const [autoDeployWebhook, setAutoDeployWebhook] = useState(true);
-  const [pollingIntervalSec, setPollingIntervalSec] = useState(300);
+  const [pollingIntervalSec, setPollingIntervalSec] = useState(0);
   const [addEnvRows, setAddEnvRows] = useState<EditableEnvRow[]>([]);
   const [addEnvRawText, setAddEnvRawText] = useState('');
   const [addEnvMode, setAddEnvMode] = useState<'list' | 'raw'>('list');
@@ -594,6 +613,7 @@ export function ProjectsPage({
   const [editActionsComposeFile, setEditActionsComposeFile] = useState('');
   const [editUseGhcrMirror, setEditUseGhcrMirror] = useState(false);
   const [editGithubToken, setEditGithubToken] = useState('');
+  const [editClearGithubToken, setEditClearGithubToken] = useState(false);
   const [editPrivateNetworkId, setEditPrivateNetworkId] = useState('');
   const [editPolling, setEditPolling] = useState(300);
   const [editWebhook, setEditWebhook] = useState(true);
@@ -1075,6 +1095,7 @@ export function ProjectsPage({
     setEditActionsComposeFile(p.actionsComposeFile || '');
     setEditUseGhcrMirror(Boolean(p.useGhcrMirror));
     setEditGithubToken('');
+    setEditClearGithubToken(false);
     setEditPrivateNetworkId(p.privateNetworkId ?? '');
     setEditPolling(p.pollingIntervalSec);
     setEditWebhook(p.autoDeployWebhook);
@@ -1180,7 +1201,7 @@ export function ProjectsPage({
             ghcrImage: editGhcrImage,
             actionsComposeFile: editActionsComposeFile,
             useGhcrMirror: editUseGhcrMirror,
-            ...(editGithubToken.trim() ? { githubToken: editGithubToken.trim() } : {}),
+            ...(editClearGithubToken ? { clearGithubToken: true } : editGithubToken.trim() ? { githubToken: editGithubToken.trim() } : {}),
             privateNetworkId: editPrivateNetworkId || null,
             pollingIntervalSec: editPolling,
             autoDeployWebhook: editWebhook,
@@ -2227,10 +2248,28 @@ export function ProjectsPage({
                       <input
                         type="password"
                         value={editGithubToken}
-                        onChange={(e) => setEditGithubToken(e.target.value)}
+                        onChange={(e) => {
+                          setEditGithubToken(e.target.value);
+                          if (e.target.value.trim()) setEditClearGithubToken(false);
+                        }}
+                        disabled={editClearGithubToken}
                         placeholder={editingProject.hasGithubToken ? 'توکن فعلی ذخیره شده (برای تغییر وارد کنید)' : 'ghp_... یا github_pat_...'}
-                        className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono"
+                        className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono disabled:opacity-50"
                       />
+                      {editingProject.hasGithubToken && (
+                        <label className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-rose-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editClearGithubToken}
+                            onChange={(e) => {
+                              setEditClearGithubToken(e.target.checked);
+                              if (e.target.checked) setEditGithubToken('');
+                            }}
+                            className="accent-rose-500"
+                          />
+                          <span>حذف توکن گیتهاب ذخیره‌شده</span>
+                        </label>
+                      )}
                     </div>
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">

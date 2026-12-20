@@ -5,7 +5,8 @@
 # =====================================================================
 set -euo pipefail
 
-VERSION="1.2.3"
+VERSION="1.2.5"
+ORIG_PWD="$PWD"
 
 resolve_install_dir() {
   if [ -n "${SOKKAN_DIR:-}" ] && [ -f "${SOKKAN_DIR}/docker-compose.yml" ]; then
@@ -20,7 +21,7 @@ resolve_install_dir() {
     echo "$candidate"
     return
   fi
-  for dir in /opt/sokkan /opt/sokanyar "$PWD"; do
+  for dir in /opt/sokkan /opt/sokanyar "$ORIG_PWD"; do
     if [ -f "${dir}/docker-compose.yml" ]; then
       echo "$dir"
       return
@@ -31,12 +32,130 @@ resolve_install_dir() {
   exit 1
 }
 
+read_env_val() {
+  local key="$1"
+  local default_val="${2:-}"
+  if [ ! -f ".env" ]; then
+    echo "$default_val"
+    return
+  fi
+  local raw
+  raw="$(grep -E "^${key}=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  # Strip matching outer quotes without evaluating shell code
+  raw="${raw#\"}"
+  raw="${raw%\"}"
+  raw="${raw#\'}"
+  raw="${raw%\'}"
+  if [ -n "$raw" ]; then
+    echo "$raw"
+  else
+    echo "$default_val"
+  fi
+}
+
 run_docker() {
   if docker info >/dev/null 2>&1; then
     docker "$@"
   else
     sudo docker "$@"
   fi
+}
+
+create_online_backup() {
+  local out_path="$1"
+  local out_dir
+  out_dir="$(dirname "$out_path")"
+  mkdir -p "$out_dir"
+  umask 077
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  mkdir -p "$tmp_dir/data"
+  run_docker exec sokkan-panel node -e '
+    process.umask(0o077);
+    const Database = require("better-sqlite3");
+    const fs = require("node:fs");
+    const file = `/tmp/sokkan-snapshot-${process.pid}-${Date.now()}.db`;
+    const db = new Database("/app/data/panel.db", { readonly: true, fileMustExist: true });
+    db.backup(file).then(() => {
+      db.close();
+      const stream = fs.createReadStream(file);
+      stream.on("end", () => fs.unlinkSync(file));
+      stream.on("error", err => { try { fs.unlinkSync(file); } catch {} console.error(err); process.exitCode = 1; });
+      stream.pipe(process.stdout);
+    }).catch(err => { try { db.close(); } catch {} try { fs.unlinkSync(file); } catch {} console.error(err); process.exitCode = 1; });
+  ' > "$tmp_dir/data/panel.db"
+  tar -czf "$out_path" -C "$INSTALL_DIR" .env caddy -C "$tmp_dir" data/panel.db
+  chmod 600 "$out_path"
+}
+
+run_migrate_env() {
+  [ -f ".env" ] || touch .env
+  umask 077
+  local wg_gid="${1:-$(read_env_val WORKSPACE_GROUP_GID 10001)}"
+  local net_name
+  net_name="$(read_env_val DOCKER_NETWORK web)"
+  local caddy_name
+  caddy_name="$(read_env_val CADDY_CONTAINER_NAME caddy)"
+  local added=0
+
+  ensure_env_key() {
+    local k="$1"
+    local v="$2"
+    if ! grep -qE "^${k}=" .env; then
+      printf '%s=%s\n' "$k" "$v" >> .env
+      echo "[+] Added missing .env key: ${k}"
+      added=$((added + 1))
+    fi
+  }
+
+  ensure_env_key "WORKSPACE_GROUP_GID" "$wg_gid"
+  ensure_env_key "TRUST_PROXY" "loopback"
+  ensure_env_key "ALLOW_CROSS_SITE_IFRAME" "false"
+  ensure_env_key "DOCKER_NETWORK" "$net_name"
+  ensure_env_key "CADDY_CONTAINER_NAME" "$caddy_name"
+  ensure_env_key "BESZEL_KEY" ""
+  ensure_env_key "GHCR_MIRROR" ""
+  chmod 600 .env
+  if [ "$added" -eq 0 ]; then
+    echo "[+] .env is up to date."
+  fi
+}
+
+run_migrate_permissions() {
+  local wg_gid
+  wg_gid="$(read_env_val WORKSPACE_GROUP_GID 10001)"
+  if ! [[ "$wg_gid" =~ ^[0-9]+$ ]] || [ "$wg_gid" -le 0 ]; then
+    echo "Error: Invalid WORKSPACE_GROUP_GID='${wg_gid}'." >&2
+    exit 1
+  fi
+  local ws_dir="${INSTALL_DIR}/data/workspaces"
+  mkdir -p "$ws_dir"
+  echo "[+] Applying non-recursive group (${wg_gid}) and setgid (2775) to ${ws_dir} and direct subdirs..."
+  if [ -w "$ws_dir" ] && chgrp "$wg_gid" "$ws_dir" 2>/dev/null; then
+    find "$ws_dir" -maxdepth 1 -type d ! -type l -exec chgrp "$wg_gid" {} + -exec chmod 2775 {} +
+  else
+    sudo find "$ws_dir" -maxdepth 1 -type d ! -type l -exec chgrp "$wg_gid" {} + -exec chmod 2775 {} +
+  fi
+  echo "[+] Workspace permissions migrated (non-recursive)."
+}
+
+run_migrate_caddy() {
+  local caddy_name
+  caddy_name="$(read_env_val CADDY_CONTAINER_NAME caddy)"
+  local caddyfile="${INSTALL_DIR}/caddy/Caddyfile"
+  if [ ! -f "$caddyfile" ]; then
+    echo "Error: ${caddyfile} not found." >&2
+    exit 1
+  fi
+  local backup="${INSTALL_DIR}/caddy/Caddyfile.bak-$(date +%Y%m%d-%H%M%S)"
+  cp "$caddyfile" "$backup"
+  chmod 600 "$backup"
+  echo "[+] Backed up Caddyfile to ${backup}"
+  echo "[!] Inspect ${caddyfile} and ensure global options include 'admin 127.0.0.1:2019' if you want Admin API mode."
+  echo "[+] Validating current Caddyfile..."
+  run_docker exec "$caddy_name" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+  echo "[+] Caddyfile is valid. Run 'sokkan reload-caddy' after any manual edits."
 }
 
 print_help() {
@@ -47,20 +166,22 @@ Usage:
   sokkan <command> [arguments]
 
 Commands:
-  status                    Show running containers and host resources
-  logs [service] [lines]    Stream container logs (default: sokkan-panel, 80 lines)
-  update                    Pull latest code from Git and rebuild sokkan-panel
-  restart [service]         Restart a service or the entire stack
-  reload-caddy              Validate and live-reload Caddyfile inside Caddy container
-  prune                     Safely prune dangling Docker images and build cache
-  hash-password [pass]      Generate bcrypt password hash for Caddy basic_auth
-  enable-beszel             Enable and start optional Beszel monitoring hub
-  disable-beszel            Stop and disable Beszel hub & agent (keeps data volume)
-  enable-agent              Configure and start the Beszel monitoring agent
-  backup [file.tar.gz]      Backup .env, caddy/Caddyfile, and data/panel.db
-  doctor                    Check Docker, web network, Caddy, Swap, and disk health
-  version                   Print Sokkan CLI version
-  help                      Show this help message
+  status                         Show running containers and host resources
+  logs [service] [lines]         Stream container logs (default: sokkan-panel, 80 lines)
+  update [--full]                Backup DB, pull latest code, migrate, and rebuild sokkan-panel
+                                 (--full also updates non-panel compose services such as Caddy)
+  migrate [env|permissions|caddy] Run idempotent migrations (default: env + permissions)
+  restart [service]              Restart a service or the entire stack
+  reload-caddy                   Validate and live-reload Caddyfile inside Caddy container
+  prune                          Safely prune dangling Docker images and build cache
+  hash-password                  Generate bcrypt password hash for Caddy basic_auth (via stdin)
+  enable-beszel                  Enable and start optional Beszel monitoring hub
+  disable-beszel                 Stop and disable Beszel hub & agent (keeps data volume)
+  enable-agent                   Configure and start the Beszel monitoring agent
+  backup [file.tar.gz]           Backup .env, caddy/Caddyfile, and data/panel.db
+  doctor                         Check Docker, web network, Caddy, Swap, and disk health
+  version                        Print Sokkan CLI version
+  help                           Show this help message
 EOF
 }
 
@@ -81,6 +202,10 @@ esac
 INSTALL_DIR="$(resolve_install_dir)"
 cd "$INSTALL_DIR"
 
+PANEL_PORT="$(read_env_val PORT 3000)"
+DOCKER_NET="$(read_env_val DOCKER_NETWORK web)"
+CADDY_NAME="$(read_env_val CADDY_CONTAINER_NAME caddy)"
+
 case "$CMD" in
   status)
     echo "=== Sokkan Stack (${INSTALL_DIR}) ==="
@@ -98,18 +223,116 @@ case "$CMD" in
     run_docker compose logs -f --tail "$LINES" "$SERVICE"
     ;;
 
+  migrate)
+    TARGET="${1:-all}"
+    case "$TARGET" in
+      env) run_migrate_env ;;
+      permissions) run_migrate_permissions ;;
+      caddy) run_migrate_caddy ;;
+      all)
+        run_migrate_env
+        run_migrate_permissions
+        echo "[!] Caddyfile migration is manual when needed: sokkan migrate caddy"
+        ;;
+      *)
+        echo "Unknown migrate target: ${TARGET} (expected: env, permissions, caddy, or all)" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
   update)
-    echo "[+] Pulling latest Sokkan changes in ${INSTALL_DIR}..."
-    git config core.fileMode false || true
-    git pull --ff-only
-    echo "[+] Rebuilding and restarting sokkan-panel..."
-    run_docker compose up -d --build sokkan-panel
-    echo "[+] Refreshing sokkan CLI symlink..."
-    chmod +x "${INSTALL_DIR}/bin/sokkan"
-    sudo ln -sf "${INSTALL_DIR}/bin/sokkan" /usr/local/bin/sokkan 2>/dev/null || true
-    echo "[+] Done! Checking health..."
-    sleep 2
-    curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" && echo "" || true
+    FULL_UPDATE="no"
+    for arg in "$@"; do
+      case "$arg" in
+        --full) FULL_UPDATE="yes" ;;
+        *) echo "Unknown option for update: ${arg}" >&2; exit 1 ;;
+      esac
+    done
+
+    if [ "${SOKKAN_UPDATE_REEXEC:-0}" != "1" ]; then
+      PREV_HEAD="$(git rev-parse HEAD 2>/dev/null || echo "")"
+      # 1. Online SQLite backup before pulling changes (if container is running)
+      if run_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'sokkan-panel'; then
+        BACKUP_FILE="${INSTALL_DIR}/data/backups/pre-update-$(date +%Y%m%d-%H%M%S).tar.gz"
+        echo "[+] Creating pre-update online backup: ${BACKUP_FILE}"
+        create_online_backup "$BACKUP_FILE"
+        # Retain latest 5 pre-update backups
+        ls -1t "${INSTALL_DIR}/data/backups"/pre-update-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
+      else
+        echo "[!] sokkan-panel is not running; skipping online pre-update backup."
+      fi
+
+      # 2. Fast-forward pull
+      echo "[+] Pulling latest Sokkan changes in ${INSTALL_DIR}..."
+      git config core.fileMode false || true
+      git pull --ff-only
+
+      # 3. Re-exec the updated CLI script so new migrate/update steps run immediately
+      chmod +x "${INSTALL_DIR}/bin/sokkan"
+      sudo ln -sf "${INSTALL_DIR}/bin/sokkan" /usr/local/bin/sokkan 2>/dev/null || true
+      export SOKKAN_UPDATE_REEXEC=1
+      export SOKKAN_UPDATE_PREV_HEAD="$PREV_HEAD"
+      if [ "$FULL_UPDATE" = "yes" ]; then
+        exec "${INSTALL_DIR}/bin/sokkan" update --full
+      else
+        exec "${INSTALL_DIR}/bin/sokkan" update
+      fi
+    fi
+
+    PREV_HEAD="${SOKKAN_UPDATE_PREV_HEAD:-}"
+    NEW_HEAD="$(git rev-parse HEAD 2>/dev/null || echo "unknown")"
+
+    # 4. Idempotent migrations (.env + non-recursive workspace group/2775)
+    run_migrate_env
+    run_migrate_permissions
+
+    # Warn if docker-compose.yml changed non-panel services (do NOT auto-recreate Caddy)
+    COMPOSE_CHANGED="no"
+    if [ -n "$PREV_HEAD" ] && [ "$PREV_HEAD" != "$NEW_HEAD" ]; then
+      if git diff --name-only "$PREV_HEAD" "$NEW_HEAD" | grep -qx 'docker-compose.yml'; then
+        COMPOSE_CHANGED="yes"
+      fi
+    fi
+
+    # 5. Rebuild sokkan-panel (or full stack with --full)
+    export SOKKAN_COMMIT_SHA="$NEW_HEAD"
+    if [ "$FULL_UPDATE" = "yes" ]; then
+      echo "[+] Running full stack update (includes non-panel services)..."
+      run_docker compose up -d --build --remove-orphans
+    else
+      echo "[+] Rebuilding and restarting sokkan-panel (commit ${NEW_HEAD:0:7})..."
+      run_docker compose up -d --build sokkan-panel
+      if [ "$COMPOSE_CHANGED" = "yes" ]; then
+        echo ""
+        echo "[!] WARNING: docker-compose.yml changed in this update."
+        echo "    Caddy and other non-panel services were NOT recreated automatically."
+        echo "    Review changes and run 'sokkan update --full' during a maintenance window if needed."
+      fi
+    fi
+
+    # 6. Wait for health check and verify running commit matches HEAD
+    echo "[+] Waiting for Sokkan health check..."
+    HEALTH_OK="no"
+    HEALTH_BODY=""
+    for _ in $(seq 1 30); do
+      if HEALTH_BODY="$(curl -fsS "http://127.0.0.1:${PANEL_PORT}/api/health" 2>/dev/null)"; then
+        HEALTH_OK="yes"
+        break
+      fi
+      sleep 2
+    done
+    if [ "$HEALTH_OK" != "yes" ]; then
+      echo "Error: Sokkan did not become healthy at http://127.0.0.1:${PANEL_PORT}/api/health" >&2
+      exit 1
+    fi
+    echo "[+] Health: ${HEALTH_BODY}"
+    if ! printf '%s' "$HEALTH_BODY" | grep -q "$NEW_HEAD"; then
+      echo "[!] WARNING: Running commitSha in /api/health does not match HEAD (${NEW_HEAD})." >&2
+      echo "    Inspect 'sokkan logs sokkan-panel' or rebuild with '--no-cache'." >&2
+    else
+      echo "[+] Verified running commit matches HEAD (${NEW_HEAD:0:7})."
+    fi
     ;;
 
   restart)
@@ -123,9 +346,9 @@ case "$CMD" in
 
   reload-caddy)
     echo "[+] Validating /etc/caddy/Caddyfile..."
-    run_docker exec caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+    run_docker exec "$CADDY_NAME" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
     echo "[+] Reloading Caddy..."
-    run_docker exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+    run_docker exec "$CADDY_NAME" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
     echo "[+] Caddy reloaded successfully."
     ;;
 
@@ -137,18 +360,23 @@ case "$CMD" in
     ;;
 
   hash-password)
-    PASS="${1:-}"
-    if [ -z "$PASS" ]; then
+    if [ "$#" -gt 0 ]; then
+      echo "Warning: Passing password as CLI argument exposes it in process lists; reading from prompt/stdin is recommended." >&2
+      PASS="$1"
+    elif [ -t 0 ]; then
       read -rsp "Enter password to hash: " PASS
       echo ""
+    else
+      IFS= read -r PASS || true
     fi
     [ -n "$PASS" ] || { echo "Error: Empty password." >&2; exit 1; }
-    run_docker run --rm caddy:2 caddy hash-password --plaintext "$PASS"
+    printf '%s\n%s\n' "$PASS" "$PASS" | run_docker run --rm -i caddy:2 caddy hash-password
     ;;
 
   enable-beszel)
+    umask 077
     touch .env
-    EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+    EXISTING_PROFILES="$(read_env_val COMPOSE_PROFILES "")"
     NEW_PROFILES="$EXISTING_PROFILES"
     case ",$NEW_PROFILES," in
       *",beszel,"*) ;;
@@ -167,7 +395,8 @@ case "$CMD" in
 
   disable-beszel)
     if [ -f .env ]; then
-      EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+      umask 077
+      EXISTING_PROFILES="$(read_env_val COMPOSE_PROFILES "")"
       NEW_PROFILES=""
       IFS=',' read -ra PARTS <<< "$EXISTING_PROFILES"
       for p in "${PARTS[@]}"; do
@@ -193,10 +422,14 @@ case "$CMD" in
     if [ -x "${INSTALL_DIR}/enable-agent.sh" ]; then
       exec "${INSTALL_DIR}/enable-agent.sh"
     else
+      umask 077
       read -rp "Paste the Beszel public key (ssh-ed25519 ...): " KEY
       [ -n "$KEY" ] || { echo "Error: Empty key." >&2; exit 1; }
+      case "$KEY" in
+        *$'\n'*|*$'\r'*|*'"'*|*'\\'*) echo "Error: Invalid characters in Beszel public key." >&2; exit 1 ;;
+      esac
       touch .env
-      EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+      EXISTING_PROFILES="$(read_env_val COMPOSE_PROFILES "")"
       NEW_PROFILES="$EXISTING_PROFILES"
       for p in beszel agent; do
         case ",$NEW_PROFILES," in
@@ -215,32 +448,16 @@ case "$CMD" in
     ;;
 
   backup)
-    OUT="${1:-${INSTALL_DIR}/sokkan-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
+    if [ -n "${1:-}" ]; then
+      case "$1" in
+        /*) OUT="$1" ;;
+        *) OUT="${ORIG_PWD}/${1}" ;;
+      esac
+    else
+      OUT="${INSTALL_DIR}/sokkan-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    fi
     echo "[+] Creating SQLite-consistent configuration backup: ${OUT}"
-    umask 077
-    TMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TMP_DIR"' EXIT
-    mkdir -p "$TMP_DIR/data"
-    # The live SQLite database uses WAL. Never copy panel.db directly: take an
-    # online backup inside the panel container, then stream the snapshot out.
-    run_docker exec sokkan-panel node -e '
-      process.umask(0o077);
-      const Database = require("better-sqlite3");
-      const fs = require("node:fs");
-      const file = `/tmp/sokkan-snapshot-${process.pid}-${Date.now()}.db`;
-      const db = new Database("/app/data/panel.db", { readonly: true, fileMustExist: true });
-      db.backup(file).then(() => {
-        db.close();
-        const stream = fs.createReadStream(file);
-        stream.on("end", () => fs.unlinkSync(file));
-        stream.on("error", err => { try { fs.unlinkSync(file); } catch {} console.error(err); process.exitCode = 1; });
-        stream.pipe(process.stdout);
-      }).catch(err => { try { db.close(); } catch {} try { fs.unlinkSync(file); } catch {} console.error(err); process.exitCode = 1; });
-    ' > "$TMP_DIR/data/panel.db"
-    tar -czf "$OUT" -C "$INSTALL_DIR" .env caddy -C "$TMP_DIR" data/panel.db
-    chmod 600 "$OUT"
-    rm -rf "$TMP_DIR"
-    trap - EXIT
+    create_online_backup "$OUT"
     echo "[+] Backup saved to ${OUT}"
     echo "[!] This archive does NOT include application database contents or Docker volumes."
     ;;
@@ -250,12 +467,12 @@ case "$CMD" in
     echo "Install dir: ${INSTALL_DIR}"
     printf "Docker daemon: "
     run_docker info >/dev/null 2>&1 && echo "OK" || echo "FAIL"
-    printf "Network 'web': "
-    run_docker network inspect web >/dev/null 2>&1 && echo "OK" || echo "MISSING"
+    printf "Network '%s': " "$DOCKER_NET"
+    run_docker network inspect "$DOCKER_NET" >/dev/null 2>&1 && echo "OK" || echo "MISSING"
     printf "Caddyfile valid: "
-    run_docker exec caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && echo "OK" || echo "FAIL"
+    run_docker exec "$CADDY_NAME" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && echo "OK" || echo "FAIL"
     printf "Panel health: "
-    curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" >/dev/null 2>&1 && echo "OK" || echo "UNREACHABLE"
+    curl -fsS "http://127.0.0.1:${PANEL_PORT}/api/health" >/dev/null 2>&1 && echo "OK" || echo "UNREACHABLE"
     printf "Swap active: "
     swapon --show | grep -q / && echo "OK" || echo "NONE"
     ;;

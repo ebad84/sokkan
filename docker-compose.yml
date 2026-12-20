@@ -15,7 +15,10 @@ services:
     networks: [web]
 
   sokkan-panel:
-    build: .
+    build:
+      context: .
+      args:
+        SOKKAN_COMMIT_SHA: ${SOKKAN_COMMIT_SHA:-unknown}
     container_name: sokkan-panel
     restart: unless-stopped
     mem_limit: 300m

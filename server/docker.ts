@@ -38,6 +38,8 @@ export function resolveDockerTarget(): DockerTarget | null {
   return null;
 }
 
+const MAX_DOCKER_RESPONSE_BYTES = 16 * 1024 * 1024;
+
 function dockerRequest<T>(
   method: string,
   reqPath: string,
@@ -69,8 +71,20 @@ function dockerRequest<T>(
 
     const req = http.request(options, (res) => {
       const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
+      let totalBytes = 0;
+      let overflowed = false;
+      res.on('data', (c: Buffer) => {
+        if (overflowed) return;
+        totalBytes += c.length;
+        if (totalBytes > MAX_DOCKER_RESPONSE_BYTES) {
+          overflowed = true;
+          req.destroy(new Error('DOCKER_RESPONSE_TOO_LARGE'));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on('end', () => {
+        if (overflowed) return;
         const raw = Buffer.concat(chunks).toString('utf8');
         let parsed: unknown = raw;
         try {
@@ -111,8 +125,20 @@ function dockerRawRequest(reqPath: string, timeoutMs = 5000): Promise<{ status: 
     };
     const req = http.request(options, (res) => {
       const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
+      let totalBytes = 0;
+      let overflowed = false;
+      res.on('data', (c: Buffer) => {
+        if (overflowed) return;
+        totalBytes += c.length;
+        if (totalBytes > MAX_DOCKER_RESPONSE_BYTES) {
+          overflowed = true;
+          req.destroy(new Error('DOCKER_RESPONSE_TOO_LARGE'));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on('end', () => {
+        if (overflowed) return;
         resolve({ status: res.statusCode ?? 500, buffer: Buffer.concat(chunks) });
       });
     });
@@ -959,7 +985,14 @@ function formatBytesHuman(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
-export async function getDockerDiskUsage(): Promise<DockerDiskCategory[]> {
+let dockerDiskUsageCache: { value: DockerDiskCategory[]; expiresAt: number } | null = null;
+const DOCKER_DISK_CACHE_TTL_MS = 30_000;
+
+export async function getDockerDiskUsage(options?: { bypassCache?: boolean }): Promise<DockerDiskCategory[]> {
+  const now = Date.now();
+  if (!options?.bypassCache && dockerDiskUsageCache && dockerDiskUsageCache.expiresAt > now) {
+    return dockerDiskUsageCache.value;
+  }
   try {
     let stdout = '';
     try {
@@ -1001,9 +1034,37 @@ export async function getDockerDiskUsage(): Promise<DockerDiskCategory[]> {
         // Ignore malformed line
       }
     }
+    dockerDiskUsageCache = { value: rows, expiresAt: Date.now() + DOCKER_DISK_CACHE_TTL_MS };
     return rows;
-  } catch {
+  } catch (err) {
+    console.warn('[docker] getDockerDiskUsage failed:', err instanceof Error ? err.message : err);
     return [];
+  }
+}
+
+export async function listDockerVolumesByPrefix(prefix: string): Promise<string[]> {
+  if (!prefix || !/^[a-zA-Z0-9_.-]+$/.test(prefix)) return [];
+  try {
+    const res = await dockerRequest<{ Volumes?: Array<{ Name?: string }> | null }>(
+      'GET',
+      '/volumes',
+      undefined,
+      8000,
+    );
+    if (res.status >= 200 && res.status < 300 && res.data && Array.isArray(res.data.Volumes)) {
+      return res.data.Volumes.map((v) => String(v.Name || '')).filter((name) => name.startsWith(prefix));
+    }
+  } catch (err) {
+    console.warn('[docker] listDockerVolumesByPrefix failed:', err instanceof Error ? err.message : err);
+  }
+  return [];
+}
+
+export async function removeDockerVolume(volumeName: string): Promise<void> {
+  if (!/^[a-zA-Z0-9_.-]+$/.test(volumeName)) return;
+  const res = await dockerRequest<unknown>('DELETE', `/volumes/${encodeURIComponent(volumeName)}`, undefined, 10000);
+  if (res.status >= 400 && res.status !== 404) {
+    throw new Error(`حذف والیوم ${volumeName} ناموفق بود (${res.status})`);
   }
 }
 
@@ -1540,6 +1601,7 @@ export async function pruneDockerUnused(options?: {
     }
   }
 
+  dockerDiskUsageCache = null;
   const hostDiskAfter = await getHostDiskSnapshot('/');
   const hostDiskFreedBytes =
     hostDiskBefore.totalBytes > 0 && hostDiskAfter.totalBytes > 0

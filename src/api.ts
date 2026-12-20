@@ -1,4 +1,18 @@
 let inMemoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
@@ -10,6 +24,7 @@ export function getAuthToken(): string | null {
 
 export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
+  headers.set('X-Requested-With', 'Sokkan-UI');
   if (inMemoryToken) {
     headers.set('X-Panel-Token', inMemoryToken);
   }
@@ -18,8 +33,11 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
   }
 
   const res = await fetch(url, { ...init, credentials: 'same-origin', headers });
-  if (res.status === 401 && inMemoryToken) {
-    inMemoryToken = null;
+  if (res.status === 401) {
+    if (inMemoryToken) inMemoryToken = null;
+    if (!url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/change-password') && !url.startsWith('/api/auth/status')) {
+      unauthorizedHandler?.();
+    }
   }
 
   const text = await res.text();
@@ -35,7 +53,7 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
       data && typeof data === 'object' && 'error' in data
         ? String((data as { error: unknown }).error)
         : `خطای سرور (${res.status})`;
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, res.status);
   }
 
   return data as T;
@@ -87,6 +105,7 @@ export function streamDeploymentLogs(
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let sawDone = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -100,6 +119,7 @@ export function streamDeploymentLogs(
           let eventName = 'message';
           let dataLine = '';
           for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) continue;
             if (line.startsWith('event:')) {
               eventName = line.slice(6).trim();
             } else if (line.startsWith('data:')) {
@@ -128,6 +148,7 @@ export function streamDeploymentLogs(
                 last_log_line: parsed.last_log_line ? String(parsed.last_log_line) : undefined,
               });
             } else if (eventName === 'done') {
+              sawDone = true;
               const st = String(parsed.status ?? 'success');
               callbacks.onDone(st, {
                 status: st,
@@ -141,6 +162,9 @@ export function streamDeploymentLogs(
             // Ignore malformed SSE frame
           }
         }
+      }
+      if (!sawDone && !controller.signal.aborted) {
+        callbacks.onError('اتصال به جریان لاگ قبل از پایان بیلد قطع شد.');
       }
     } catch (err) {
       if (!controller.signal.aborted) {

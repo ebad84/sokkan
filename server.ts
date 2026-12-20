@@ -20,6 +20,7 @@ import {
 } from './server/bootstrap.ts';
 import {
   applyCaddyfile,
+  findManualCaddyDomainConflict,
   isCaddyAvailable,
   listCaddySnapshots,
   renderManagedRoutesBlock,
@@ -31,23 +32,30 @@ import {
   cleanupProjectWorkspace,
   deployLogBus,
   getProjectWorkspaceEnvPath,
+  hasActiveBuild,
   resolveProjectWorkspacePath,
   startBackgroundSchedulers,
   syncWorkspaceEnvFile,
   triggerDeployment,
 } from './server/cicd.ts';
+import { isReservedSlug } from './server/workspaceSafety.ts';
 import {
+  burnDummyPasswordCheck,
   decryptBackupPayload,
   decryptSecret,
   encryptBackupPayload,
   encryptSecret,
+  generateId,
   generateRandomHex,
   hashPassword,
+  hashPasswordAsync,
   isEncryptedBackupEnvelope,
   maskSecret,
   signSessionToken,
+  tryDecryptSecret,
   verifyGitHubSignature,
   verifyPassword,
+  verifyPasswordAsync,
   verifyPlainPasscode,
   verifySessionToken,
 } from './server/crypto.ts';
@@ -58,6 +66,8 @@ import {
   getResourcePrivateNetworks,
   getSetting,
   getWorkspacesDir,
+  isTokenJtiRevoked,
+  revokeTokenJti,
   setSetting,
   syncPrimaryNetworkAttachment,
   type CaddySnapshotRow,
@@ -109,6 +119,7 @@ import {
 import {
   completeInstallationCallback,
   completeManifestCallback,
+  consumeGitHubAppState,
   createManifestRequest,
   disconnectGitHubApp,
   escapeHtml,
@@ -135,13 +146,30 @@ interface AuthenticatedRequest extends Request {
 }
 
 const app = express();
-app.set('trust proxy', 1);
+function resolveTrustProxySetting(): boolean | number | string {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw) return 'loopback';
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  const asNum = Number(raw);
+  if (Number.isInteger(asNum) && asNum >= 0) return asNum;
+  return raw;
+}
+app.set('trust proxy', resolveTrustProxySetting());
 const PORT = Number(process.env.PORT || 3000);
+const ALLOW_CROSS_SITE_IFRAME = process.env.ALLOW_CROSS_SITE_IFRAME === 'true';
 
-// Baseline security headers (preserve iframe embed compatibility by omitting X-Frame-Options)
-app.use((_req, res, next) => {
+// Baseline security headers (CSP frame-ancestors enabled unless explicitly embedded cross-site)
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
+  if (!ALLOW_CROSS_SITE_IFRAME) {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+  }
+  if (isHttpsRequest(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
@@ -150,12 +178,13 @@ const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000;
 const AUTH_RATE_MAX_FAILURES = 15;
 const authFailureBuckets = new Map<string, number[]>();
 
-function getClientIpKey(req: Request): string {
-  return String(req.ip || req.socket.remoteAddress || 'unknown');
+function getClientIpKey(req: Request, scope?: string): string {
+  const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+  return scope ? `${ip}:${scope.trim().toLowerCase().slice(0, 64)}` : ip;
 }
 
-function isAuthRateLimited(req: Request): boolean {
-  const key = getClientIpKey(req);
+function isAuthRateLimited(req: Request, scope?: string): boolean {
+  const key = getClientIpKey(req, scope);
   const now = Date.now();
   const recent = (authFailureBuckets.get(key) ?? []).filter((ts) => now - ts < AUTH_RATE_WINDOW_MS);
   if (recent.length === 0) {
@@ -166,8 +195,8 @@ function isAuthRateLimited(req: Request): boolean {
   return recent.length >= AUTH_RATE_MAX_FAILURES;
 }
 
-function recordAuthFailure(req: Request): void {
-  const key = getClientIpKey(req);
+function recordAuthFailure(req: Request, scope?: string): void {
+  const key = getClientIpKey(req, scope);
   const now = Date.now();
   const recent = (authFailureBuckets.get(key) ?? []).filter((ts) => now - ts < AUTH_RATE_WINDOW_MS);
   recent.push(now);
@@ -182,8 +211,8 @@ function recordAuthFailure(req: Request): void {
   }
 }
 
-function clearAuthFailures(req: Request): void {
-  authFailureBuckets.delete(getClientIpKey(req));
+function clearAuthFailures(req: Request, scope?: string): void {
+  authFailureBuckets.delete(getClientIpKey(req, scope));
 }
 
 // GitHub Webhook route needs exact raw body BEFORE express.json() consumes it
@@ -196,25 +225,21 @@ app.post(
       const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as
         | ProjectRow
         | undefined;
-      if (!project) {
-        res.status(404).json({ error: 'پروژه پیدا نشد.' });
-        return;
-      }
-      if (project.auto_deploy_webhook !== 1) {
-        res.status(403).json({ error: 'وب‌هوک خودکار برای این پروژه غیرفعال است.' });
+      if (!project || project.auto_deploy_webhook !== 1) {
+        res.status(401).json({ error: 'درخواست وب‌هوک نامعتبر است.' });
         return;
       }
 
-      const secret = decryptSecret(project.webhook_secret_enc);
-      if (!secret) {
-        res.status(400).json({ error: 'کلید امنیتی وب‌هوک برای این پروژه تنظیم نشده است.' });
+      const { value: secret, error: decErr } = tryDecryptSecret(project.webhook_secret_enc);
+      if (decErr || !secret) {
+        res.status(401).json({ error: 'درخواست وب‌هوک نامعتبر است.' });
         return;
       }
 
       const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
       const sig = req.header('x-hub-signature-256');
       if (!verifyGitHubSignature(rawBody, sig, secret)) {
-        res.status(401).json({ error: 'امضای دیجیتال وب‌هوک نامعتبر است.' });
+        res.status(401).json({ error: 'درخواست وب‌هوک نامعتبر است.' });
         return;
       }
 
@@ -233,6 +258,14 @@ app.post(
       const expectedRef = `refs/heads/${project.branch}`;
 
       if (eventType === 'workflow_run') {
+        if (project.deploy_strategy !== 'github_actions') {
+          res.json({
+            ok: true,
+            ignored: true,
+            message: 'رویداد workflow_run برای پروژه با بیلد محلی نادیده گرفته شد.',
+          });
+          return;
+        }
         if (payload.action !== 'completed' || payload.workflow_run?.conclusion !== 'success') {
           res.json({
             ok: true,
@@ -341,6 +374,9 @@ app.post(
       for (const project of matchingProjects) {
         const expectedRef = `refs/heads/${project.branch}`;
         if (eventType === 'workflow_run') {
+          if (project.deploy_strategy !== 'github_actions') {
+            continue;
+          }
           if (payload.action !== 'completed' || payload.workflow_run?.conclusion !== 'success') {
             continue;
           }
@@ -373,8 +409,9 @@ app.post(
         deploymentIds: triggered,
       });
     } catch (err) {
+      console.warn('[webhook:github-app] error:', err instanceof Error ? err.message : err);
       res.status(400).json({
-        error: err instanceof Error ? err.message : 'خطا در پردازش وب‌هوک GitHub App',
+        error: 'خطا در پردازش وب‌هوک GitHub App',
       });
     }
   },
@@ -385,14 +422,20 @@ app.use('/api/backup/import', express.json({ limit: '10mb' }));
 app.use(express.json({ limit: '2mb' }));
 
 function serializeProject(p: ProjectRow) {
-  const token = decryptSecret(p.github_token_enc);
-  const webhookSecret = decryptSecret(p.webhook_secret_enc);
+  const tokenRes = tryDecryptSecret(p.github_token_enc);
+  const webhookRes = tryDecryptSecret(p.webhook_secret_enc);
+  const envRes = tryDecryptSecret(p.env_vars_enc);
+  const token = tokenRes.value;
+  const webhookSecret = webhookRes.value;
+  const decryptionError = tokenRes.error || webhookRes.error || envRes.error;
   let envKeys: string[] = [];
-  try {
-    const parsed = JSON.parse(decryptSecret(p.env_vars_enc) || '{}') as Record<string, string>;
-    envKeys = Object.keys(parsed);
-  } catch {
-    envKeys = [];
+  if (!envRes.error) {
+    try {
+      const parsed = JSON.parse(envRes.value || '{}') as Record<string, string>;
+      envKeys = Object.keys(parsed);
+    } catch {
+      envKeys = [];
+    }
   }
 
   const networks = getResourcePrivateNetworks('project', p.id, p.private_network_id).map((n) => ({
@@ -440,6 +483,7 @@ function serializeProject(p: ProjectRow) {
     githubInstallationId: p.github_installation_id || 0,
     privateNetworkId: p.private_network_id,
     networks,
+    ...(decryptionError ? { decryptionError } : {}),
     createdAt: p.created_at,
     updatedAt: p.updated_at,
   };
@@ -468,6 +512,10 @@ function findDomainConflict(
         .prepare('SELECT name FROM services WHERE LOWER(domain) = ? AND caddy_enabled = 1')
         .get(normalized) as { name: string } | undefined);
   if (svc) return `سرویس «${svc.name}»`;
+
+  const caddyfile = getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
+  const manualConflict = findManualCaddyDomainConflict(domain, caddyfile);
+  if (manualConflict) return `بخش دستی Caddyfile (${manualConflict})`;
   return null;
 }
 
@@ -502,23 +550,31 @@ function isHttpsRequest(req: Request): boolean {
 function setSessionCookie(req: Request, res: Response, token: string): void {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
   const https = isHttpsRequest(req);
+  const crossSite = https && ALLOW_CROSS_SITE_IFRAME;
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    https ? 'SameSite=None' : 'SameSite=Lax',
+    crossSite ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
   if (https) {
     parts.push('Secure');
-    parts.push('Partitioned');
+    if (crossSite) {
+      parts.push('Partitioned');
+    }
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function clearSessionCookie(req: Request, res: Response): void {
   const https = isHttpsRequest(req);
-  const suffix = https ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+  const crossSite = https && ALLOW_CROSS_SITE_IFRAME;
+  const suffix = crossSite
+    ? 'SameSite=None; Secure; Partitioned'
+    : https
+      ? 'SameSite=Lax; Secure'
+      : 'SameSite=Lax';
   res.setHeader('Set-Cookie', [
     `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; ${suffix}; Max-Age=0`,
     `${LEGACY_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; ${suffix}; Max-Age=0`,
@@ -544,9 +600,9 @@ function extractPanelToken(req: Request): { token: string; fromCookie: boolean }
 
 function isSameOriginMutation(req: Request): boolean {
   const origin = req.header('origin');
-  if (!origin) return true;
+  if (!origin) return false;
   const host = (req.header('x-forwarded-host') || req.header('host') || '').split(',')[0].trim().toLowerCase();
-  if (!host) return true;
+  if (!host) return false;
   try {
     const parsed = new URL(origin);
     return parsed.host.toLowerCase() === host;
@@ -558,12 +614,13 @@ function isSameOriginMutation(req: Request): boolean {
 function getAuthState() {
   const envPasscode = process.env.PANEL_ADMIN_PASSCODE?.trim() ?? '';
   const claimedHash = getSetting('admin_password_hash');
-  const hasAdminUser = Boolean(
-    db.prepare("SELECT id FROM users WHERE username = 'admin'").get(),
-  );
+  const adminRow = db
+    .prepare("SELECT id, password_hash FROM users WHERE id = 'usr_admin' OR username = 'admin' LIMIT 1")
+    .get() as { id: string; password_hash: string } | undefined;
+  const adminHasPassword = Boolean(claimedHash || (adminRow && adminRow.password_hash));
   return {
     envPasscodeActive: envPasscode.length > 0,
-    needsSetup: envPasscode.length === 0 && !claimedHash && !hasAdminUser,
+    needsSetup: envPasscode.length === 0 && !adminHasPassword,
   };
 }
 
@@ -578,6 +635,7 @@ function revokeUserSessions(userId: string): void {
 function resolveSessionUser(token: string): AuthUser | null {
   const payload = verifySessionToken(token);
   if (!payload) return null;
+  if (payload.jti && isTokenJtiRevoked(payload.jti)) return null;
 
   const envPasscode = process.env.PANEL_ADMIN_PASSCODE?.trim() ?? '';
   const targetUserId = payload.userId || (payload.role === 'admin' ? 'usr_admin' : '');
@@ -692,19 +750,19 @@ function canAccessContainer(
   ownerLabel?: string,
 ): boolean {
   if (user.role === 'admin') return true;
-  if (['caddy', 'sokkan-panel', 'beszel', 'beszel-agent'].includes(containerName)) {
+  if (['caddy', 'sokkan-panel', 'beszel', 'beszel-agent', 'kuma'].includes(containerName)) {
     return false;
   }
-  if (ownerLabel && ownerLabel === user.id) return true;
-  const ownedNames = getUserOwnedContainerSlugs(user.id);
-  return ownedNames.has(containerName);
+  return Boolean(ownerLabel && ownerLabel === user.id);
 }
 
 // Public Health & Auth Routes
 app.get('/api/health', (_req, res) => {
+  const versionInfo = getLocalVersionInfo();
   res.json({
     ok: true,
-    version: getLocalVersionInfo().version,
+    version: versionInfo.version,
+    commitSha: process.env.SOKKAN_COMMIT_SHA || versionInfo.commitSha || '',
     time: new Date().toISOString(),
   });
 });
@@ -723,7 +781,7 @@ app.get('/api/auth/status', (req, res) => {
   });
 });
 
-app.post('/api/auth/setup', (req, res) => {
+app.post('/api/auth/setup', async (req, res) => {
   if (isAuthRateLimited(req)) {
     res.status(429).json({ error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.' });
     return;
@@ -734,12 +792,24 @@ app.post('/api/auth/setup', (req, res) => {
     res.status(409).json({ error: 'رمز مدیر قبلاً تنظیم شده است.' });
     return;
   }
+  const setupToken = process.env.PANEL_SETUP_TOKEN?.trim() ?? '';
+  if (setupToken) {
+    const provided =
+      (typeof req.body?.setupToken === 'string' ? req.body.setupToken : '') ||
+      req.header('x-setup-token') ||
+      '';
+    if (!verifyPlainPasscode(provided.trim(), setupToken)) {
+      recordAuthFailure(req);
+      res.status(403).json({ error: 'توکن راه‌اندازی اولیه نامعتبر است.' });
+      return;
+    }
+  }
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (password.length < 8) {
     res.status(400).json({ error: 'رمز عبور باید حداقل ۸ کاراکتر باشد.' });
     return;
   }
-  const hash = hashPassword(password);
+  const hash = await hashPasswordAsync(password);
   const claimed = claimAdminPasswordAtomic(hash);
   if (!claimed) {
     recordAuthFailure(req);
@@ -765,16 +835,16 @@ app.post('/api/auth/setup', (req, res) => {
   res.status(201).json({ token, expiresAt: exp, user });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  if (isAuthRateLimited(req)) {
+app.post('/api/auth/login', async (req, res) => {
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username : 'admin';
+  const username = rawUsername.trim().toLowerCase() || 'admin';
+  if (isAuthRateLimited(req, username)) {
     res.status(429).json({
       error: 'تعداد تلاش‌های ناموفق ورود بیش از حد مجاز است. لطفاً ۱۵ دقیقه دیگر مجدداً تلاش کنید.',
     });
     return;
   }
 
-  const rawUsername = typeof req.body?.username === 'string' ? req.body.username : 'admin';
-  const username = rawUsername.trim().toLowerCase() || 'admin';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!password) {
     res.status(400).json({ error: 'رمز عبور را وارد کنید.' });
@@ -799,43 +869,43 @@ app.post('/api/auth/login', (req, res) => {
       .get(username) as UserRow | undefined;
 
     if (row) {
-      if (row.is_active !== 1) {
-        recordAuthFailure(req);
-        res.status(403).json({ error: 'این حساب کاربری توسط مدیر غیرفعال شده است.' });
-        return;
-      }
-      if (row.password_hash && verifyPassword(password, row.password_hash)) {
-        authenticatedUser = {
-          id: row.id,
-          username: row.username,
-          displayName: row.display_name,
-          role: row.role === 'admin' ? 'admin' : 'member',
-        };
+      if (row.password_hash) {
+        const ok = await verifyPasswordAsync(password, row.password_hash);
+        if (ok && row.is_active === 1) {
+          authenticatedUser = {
+            id: row.id,
+            username: row.username,
+            displayName: row.display_name,
+            role: row.role === 'admin' ? 'admin' : 'member',
+          };
+        }
+      } else {
+        await burnDummyPasswordCheck(password);
       }
     } else if (username === 'admin') {
       const legacyHash = getSetting('admin_password_hash');
-      if (!legacyHash) {
-        res.status(400).json({ error: 'ابتدا رمز مدیر را در فرم راه‌اندازی اولیه ثبت کنید.' });
-        return;
-      }
-      if (verifyPassword(password, legacyHash)) {
+      if (legacyHash && (await verifyPasswordAsync(password, legacyHash))) {
         authenticatedUser = {
           id: 'usr_admin',
           username: 'admin',
           displayName: 'مدیر کل سیستم',
           role: 'admin',
         };
+      } else if (!legacyHash) {
+        await burnDummyPasswordCheck(password);
       }
+    } else {
+      await burnDummyPasswordCheck(password);
     }
   }
 
   if (!authenticatedUser) {
-    recordAuthFailure(req);
+    recordAuthFailure(req, username);
     res.status(401).json({ error: 'نام کاربری یا رمز عبور نادرست است.' });
     return;
   }
 
-  clearAuthFailures(req);
+  clearAuthFailures(req, username);
   const exp = Date.now() + SESSION_TTL_MS;
   const token = signSessionToken({
     userId: authenticatedUser.id,
@@ -848,16 +918,22 @@ app.post('/api/auth/login', (req, res) => {
   res.json({ token, expiresAt: exp, user: authenticatedUser });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
   const { token } = extractPanelToken(req);
-  const user = token ? resolveSessionUser(token) : null;
-  if (user) revokeUserSessions(user.id);
+  const payload = token ? verifySessionToken(token) : null;
+  if (payload?.jti) {
+    revokeTokenJti(payload.jti, payload.exp);
+  }
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
-app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
   const user = req.authUser!;
+  if (isAuthRateLimited(req, `pwd:${user.id}`)) {
+    res.status(429).json({ error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است.' });
+    return;
+  }
   const envPasscode = process.env.PANEL_ADMIN_PASSCODE?.trim() ?? '';
   if (user.id === 'usr_admin' && envPasscode.length > 0) {
     res.status(400).json({
@@ -874,12 +950,14 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
   }
 
   const row = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as UserRow | undefined;
-  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+  if (!row || !(await verifyPasswordAsync(currentPassword, row.password_hash))) {
+    recordAuthFailure(req, `pwd:${user.id}`);
     res.status(401).json({ error: 'رمز عبور فعلی نادرست است.' });
     return;
   }
+  clearAuthFailures(req, `pwd:${user.id}`);
 
-  const nextHash = hashPassword(newPassword);
+  const nextHash = await hashPasswordAsync(newPassword);
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
     nextHash,
@@ -887,11 +965,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
     user.id,
   );
   if (user.id === 'usr_admin') {
-    db.prepare('UPDATE settings SET value = ?, updated_at = ? WHERE key = ?').run(
-      nextHash,
-      now,
-      'admin_password_hash',
-    );
+    setSetting('admin_password_hash', nextHash);
   }
   revokeUserSessions(user.id);
   clearSessionCookie(req, res);
@@ -973,7 +1047,7 @@ app.post('/api/users', requireAuth, requireAdmin, (req, res) => {
       return;
     }
 
-    const id = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = generateId('usr');
     const now = new Date().toISOString();
     const hash = hashPassword(password);
 
@@ -1204,9 +1278,9 @@ app.post('/api/networks', requireAuth, async (req: AuthenticatedRequest, res) =>
       res.status(400).json({ error: 'نام نمایشی شبکه الزامی است.' });
       return;
     }
-    if (!rawSlug || !/^[a-z0-9-]{2,36}$/.test(rawSlug)) {
+    if (!rawSlug || !/^[a-z0-9-]{2,36}$/.test(rawSlug) || isReservedSlug(rawSlug)) {
       res.status(400).json({
-        error: 'شناسه انگلیسی شبکه باید بین ۲ تا ۳۶ کاراکتر و شامل حروف کوچک، عدد و خط تیره باشد.',
+        error: 'شناسه انگلیسی شبکه نامعتبر یا رزروشده است (باید بین ۲ تا ۳۶ کاراکتر و شامل حروف کوچک، عدد و خط تیره باشد).',
       });
       return;
     }
@@ -1240,7 +1314,7 @@ app.post('/api/networks', requireAuth, async (req: AuthenticatedRequest, res) =>
       });
     }
 
-    const id = `net_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = generateId('net');
     const now = new Date().toISOString();
 
     db.prepare(
@@ -1350,7 +1424,7 @@ app.post('/api/networks/:id/attach', requireAuth, async (req: AuthenticatedReque
     }
 
     const now = new Date().toISOString();
-    const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const attId = generateId('att');
     db.prepare(
       `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -1515,7 +1589,7 @@ app.post('/api/networks/:id/inject-env', requireAuth, async (req: AuthenticatedR
 
     // Ensure target project is attached to this private network so DNS resolves cleanly
     const now = new Date().toISOString();
-    const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const attId = generateId('att');
     db.prepare(
       `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
        VALUES (?, ?, 'project', ?, ?, ?)
@@ -1647,7 +1721,7 @@ app.get('/api/system/status', requireAuth, async (req: AuthenticatedRequest, res
       isGitAvailable(),
       isCaddyAvailable(),
       getSystemHostMetrics(),
-      fetchBeszelTelemetry(),
+      user.role === 'admin' ? fetchBeszelTelemetry() : Promise.resolve({ configured: false, reachable: false, systemName: '', status: 'restricted' }),
     ]);
 
     const recentSamples = db
@@ -1747,7 +1821,12 @@ app.get(['/api/github/app/callback', '/api/github/app/callback/'], async (req, r
   const state = typeof req.query.state === 'string' ? req.query.state : '';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   try {
-    const { status, installUrl } = await completeManifestCallback(code, state);
+    const { token: sessionTok } = extractPanelToken(req);
+    const sessionUser = sessionTok ? resolveSessionUser(sessionTok) : null;
+    const { status, installUrl, baseUrl } = await completeManifestCallback(code, state, sessionUser?.id);
+    const targetOrigin = (() => {
+      try { return new URL(baseUrl).origin; } catch { return ''; }
+    })();
     const safeInstallUrl = escapeHtml(installUrl);
     const safeName = escapeHtml(status.name || status.slug);
     res.send(`<!DOCTYPE html>
@@ -1765,8 +1844,8 @@ app.get(['/api/github/app/callback', '/api/github/app/callback/'], async (req, r
   </div>
   <script>
     try {
-      if (window.opener) {
-        window.opener.postMessage({ type: 'SOKKAN_GITHUB_APP_EVENT', stage: 'created' }, '*');
+      if (window.opener && ${JSON.stringify(targetOrigin)}) {
+        window.opener.postMessage({ type: 'SOKKAN_GITHUB_APP_EVENT', stage: 'created' }, ${JSON.stringify(targetOrigin)});
       }
     } catch (e) {}
     setTimeout(function () {
@@ -1793,8 +1872,21 @@ app.get(['/api/github/app/callback', '/api/github/app/callback/'], async (req, r
 
 app.get(['/api/github/app/installed', '/api/github/app/installed/'], async (req, res) => {
   const installationId = Number(req.query.installation_id || 0);
+  const stateParam = typeof req.query.state === 'string' ? req.query.state : '';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   try {
+    const { token: sessionTok } = extractPanelToken(req);
+    const sessionUser = sessionTok ? resolveSessionUser(sessionTok) : null;
+    const storedState = stateParam ? consumeGitHubAppState(stateParam, 'install') : null;
+    if (!storedState && (!sessionUser || sessionUser.role !== 'admin')) {
+      throw new Error('نشست تایید نصب گیتهاب نامعتبر است. لطفاً از داخل پنل مدیریت اقدام کنید.');
+    }
+    const targetOrigin = (() => {
+      if (storedState?.baseUrl) {
+        try { return new URL(storedState.baseUrl).origin; } catch { return ''; }
+      }
+      return '';
+    })();
     const status = await completeInstallationCallback(installationId);
     const accounts = escapeHtml(status.installations.map((i) => '@' + i.accountLogin).join('، '));
     res.send(`<!DOCTYPE html>
@@ -1810,8 +1902,10 @@ app.get(['/api/github/app/installed', '/api/github/app/installed/'], async (req,
   </div>
   <script>
     try {
-      if (window.opener) {
-        window.opener.postMessage({ type: 'SOKKAN_GITHUB_APP_EVENT', stage: 'installed' }, '*');
+      if (window.opener && ${JSON.stringify(targetOrigin)}) {
+        window.opener.postMessage({ type: 'SOKKAN_GITHUB_APP_EVENT', stage: 'installed' }, ${JSON.stringify(targetOrigin)});
+        setTimeout(function () { window.close(); }, 900);
+      } else if (window.opener) {
         setTimeout(function () { window.close(); }, 900);
       } else {
         setTimeout(function () { window.location.href = '/'; }, 1200);
@@ -1923,6 +2017,12 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       return;
     }
 
+    if (isReservedSlug(rawSlug)) {
+      res.status(400).json({
+        error: `شناسه «${rawSlug}» برای سرویس‌های سیستمی سکان رزرو شده است. لطفاً شناسه دیگری انتخاب کنید.`,
+      });
+      return;
+    }
     const existingWorkspace = resolveProjectWorkspacePath(rawSlug);
     if (existingWorkspace && fs.existsSync(existingWorkspace)) {
       res.status(409).json({ error: 'فضای کاری با این شناسه از قبل وجود دارد. برای جلوگیری از استفاده یا حذف ناخواسته داده‌ها، شناسه دیگری انتخاب کنید یا ابتدا فضای موجود را ایمن بررسی کنید.' }); return;
@@ -1996,7 +2096,9 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
     }
     const caddyExtraDirectives = user.role === 'admin' ? requestedExtraDirectives : '';
     const autoDeployWebhook = body.autoDeployWebhook !== false;
-    const pollingIntervalSec = Math.max(0, Math.min(86400, Number(body.pollingIntervalSec ?? 300)));
+    const defaultPolling = body.autoDeployWebhook !== false ? 0 : 300;
+    const rawPollingCreate = body.pollingIntervalSec !== undefined ? Number(body.pollingIntervalSec) : defaultPolling;
+    const pollingIntervalSec = Number.isFinite(rawPollingCreate) ? Math.max(0, Math.min(86400, Math.round(rawPollingCreate))) : defaultPolling;
     const githubToken = typeof body.githubToken === 'string' ? body.githubToken.trim() : '';
     const webhookSecretInput =
       typeof body.webhookSecret === 'string' && body.webhookSecret.trim()
@@ -2012,7 +2114,7 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       }
     }
 
-    const id = `prj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = generateId('prj');
     const now = new Date().toISOString();
     const githubInstallationId =
       Number.isInteger(Number(body.githubInstallationId)) && Number(body.githubInstallationId) > 0
@@ -2383,15 +2485,18 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
           ? 1
           : 0
         : existing.auto_deploy_webhook;
+    const parsedPolling = body.pollingIntervalSec !== undefined ? Number(body.pollingIntervalSec) : NaN;
     const pollingIntervalSec =
-      body.pollingIntervalSec !== undefined
-        ? Math.max(0, Math.min(86400, Number(body.pollingIntervalSec)))
+      body.pollingIntervalSec !== undefined && Number.isFinite(parsedPolling)
+        ? Math.max(0, Math.min(86400, Math.round(parsedPolling)))
         : existing.polling_interval_sec;
 
     const githubTokenEnc =
-      typeof body.githubToken === 'string' && body.githubToken.trim()
-        ? encryptSecret(body.githubToken.trim())
-        : existing.github_token_enc;
+      body.clearGithubToken === true || body.githubToken === null
+        ? ''
+        : typeof body.githubToken === 'string' && body.githubToken.trim()
+          ? encryptSecret(body.githubToken.trim())
+          : existing.github_token_enc;
 
     const webhookSecretEnc =
       typeof body.webhookSecret === 'string' && body.webhookSecret.trim()
@@ -2527,6 +2632,10 @@ app.delete('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, r
     res.status(403).json({ error: 'شما مجوز حذف این پروژه را ندارید.' });
     return;
   }
+  if (hasActiveBuild(id)) {
+    res.status(409).json({ error: 'یک فرآیند بیلد برای این پروژه در حال اجرا است؛ تا پایان آن صبر کنید.' });
+    return;
+  }
 
   const removeVolumes =
     req.query.removeVolumes === '1' ||
@@ -2615,7 +2724,12 @@ app.get('/api/deployments', requireAuth, (req: AuthenticatedRequest, res) => {
       return;
     }
     const rows = db
-      .prepare('SELECT * FROM deployments WHERE project_id = ? ORDER BY started_at DESC LIMIT 40')
+      .prepare(
+        `SELECT id, project_id, trigger_type, status, commit_sha, commit_message, '' AS logs,
+                started_at, finished_at, execution_mode, current_step, current_step_label,
+                progress_percent, last_log_line, requested_by_admin_id
+         FROM deployments WHERE project_id = ? ORDER BY started_at DESC LIMIT 40`,
+      )
       .all(projectId) as DeploymentRow[];
     res.json(rows);
     return;
@@ -2623,10 +2737,20 @@ app.get('/api/deployments', requireAuth, (req: AuthenticatedRequest, res) => {
 
   const rows =
     user.role === 'admin'
-      ? (db.prepare('SELECT * FROM deployments ORDER BY started_at DESC LIMIT 40').all() as DeploymentRow[])
+      ? (db
+          .prepare(
+            `SELECT id, project_id, trigger_type, status, commit_sha, commit_message, '' AS logs,
+                    started_at, finished_at, execution_mode, current_step, current_step_label,
+                    progress_percent, last_log_line, requested_by_admin_id
+             FROM deployments ORDER BY started_at DESC LIMIT 40`,
+          )
+          .all() as DeploymentRow[])
       : (db
           .prepare(
-            `SELECT d.* FROM deployments d
+            `SELECT d.id, d.project_id, d.trigger_type, d.status, d.commit_sha, d.commit_message, '' AS logs,
+                    d.started_at, d.finished_at, d.execution_mode, d.current_step, d.current_step_label,
+                    d.progress_percent, d.last_log_line, d.requested_by_admin_id
+             FROM deployments d
              INNER JOIN projects p ON d.project_id = p.id
              WHERE p.owner_user_id = ?
              ORDER BY d.started_at DESC LIMIT 40`,
@@ -2672,8 +2796,9 @@ app.get('/api/deployments/:id/stream', requireAuth, (req: AuthenticatedRequest, 
   }
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
 
   res.write(
@@ -2703,31 +2828,47 @@ app.get('/api/deployments/:id/stream', requireAuth, (req: AuthenticatedRequest, 
     return;
   }
 
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': keepalive\n\n');
+    }
+  }, 15_000);
+  keepAlive.unref?.();
+
   const onLog = (chunk: string) => {
-    res.write(`event: log\ndata: ${JSON.stringify({ chunk })}\n\n`);
+    if (!res.writableEnded) {
+      res.write(`event: log\ndata: ${JSON.stringify({ chunk })}\n\n`);
+    }
   };
   const onProgress = (progress: Record<string, unknown>) => {
-    res.write(`event: progress\ndata: ${JSON.stringify(progress)}\n\n`);
+    if (!res.writableEnded) {
+      res.write(`event: progress\ndata: ${JSON.stringify(progress)}\n\n`);
+    }
   };
   const onDone = (status: string) => {
-    const latest = db
-      .prepare("SELECT finished_at, current_step, current_step_label, progress_percent FROM deployments WHERE id = ?")
-      .get(id) as
-      | { finished_at: string | null; current_step: string; current_step_label: string; progress_percent: number }
-      | undefined;
-    res.write(
-      `event: done\ndata: ${JSON.stringify({
-        status,
-        finished_at: latest?.finished_at ?? new Date().toISOString(),
-        current_step: latest?.current_step ?? (status === "success" ? "done" : "failed"),
-        current_step_label: latest?.current_step_label ?? "",
-        progress_percent: status === "success" ? 100 : (latest?.progress_percent ?? 0),
-      })}\n\n`,
-    );
-    cleanup();
-    res.end();
+    if (!res.writableEnded) {
+      const latest = db
+        .prepare("SELECT finished_at, current_step, current_step_label, progress_percent FROM deployments WHERE id = ?")
+        .get(id) as
+        | { finished_at: string | null; current_step: string; current_step_label: string; progress_percent: number }
+        | undefined;
+      res.write(
+        `event: done\ndata: ${JSON.stringify({
+          status,
+          finished_at: latest?.finished_at ?? new Date().toISOString(),
+          current_step: latest?.current_step ?? (status === "success" ? "done" : "failed"),
+          current_step_label: latest?.current_step_label ?? "",
+          progress_percent: status === "success" ? 100 : (latest?.progress_percent ?? 0),
+        })}\n\n`,
+      );
+      cleanup();
+      res.end();
+    } else {
+      cleanup();
+    }
   };
   const cleanup = () => {
+    clearInterval(keepAlive);
     deployLogBus.off(`log:${id}`, onLog);
     deployLogBus.off(`progress:${id}`, onProgress);
     deployLogBus.off(`done:${id}`, onDone);
@@ -2821,7 +2962,8 @@ app.get('/api/containers/:id/logs', requireAuth, async (req: AuthenticatedReques
       res.status(403).json({ error: 'شما مجوز مشاهده لاگ این کانتینر را ندارید.' });
       return;
     }
-    const tail = Number(req.query.tail || 200);
+    const parsedTail = Number(req.query.tail);
+    const tail = Number.isFinite(parsedTail) ? Math.max(10, Math.min(1000, Math.round(parsedTail))) : 200;
     const logs = await getContainerLogs(id, tail);
     res.json({ logs });
   } catch (err) {
@@ -2865,6 +3007,10 @@ app.get('/api/docker/disk-usage', requireAuth, requireAdmin, async (_req, res) =
 });
 
 app.post('/api/docker/prune', requireAuth, requireAdmin, async (req, res) => {
+  if (hasActiveBuild()) {
+    res.status(409).json({ error: 'در حین اجرای بیلد فعال امکان پاک‌سازی فضای داکر وجود ندارد.' });
+    return;
+  }
   const dockerUp = await isDockerAvailable();
   if (!dockerUp) {
     res.status(400).json({ error: 'سوکت داکر در این محیط متصل نیست.' });
@@ -2898,6 +3044,7 @@ app.post('/api/docker/prune', requireAuth, requireAdmin, async (req, res) => {
     const heartbeat = setInterval(() => {
       writeEvent({ type: 'ping', ts: Date.now() });
     }, 4000);
+    req.on('close', () => clearInterval(heartbeat));
 
     try {
       const result = await pruneDockerUnused({
@@ -2995,6 +3142,12 @@ app.post('/api/services', requireAuth, async (req: AuthenticatedRequest, res) =>
       return;
     }
 
+    if (isReservedSlug(rawSlug)) {
+      res.status(400).json({
+        error: `شناسه «${rawSlug}» برای سرویس‌های سیستمی سکان رزرو شده است. لطفاً شناسه دیگری انتخاب کنید.`,
+      });
+      return;
+    }
     const slugUsedInProjects = db.prepare('SELECT id FROM projects WHERE slug = ?').get(rawSlug);
     if (slugUsedInProjects) {
       res.status(409).json({ error: `شناسه «${rawSlug}» قبلاً در پروژه‌ها استفاده شده است.` });
@@ -3023,16 +3176,14 @@ app.post('/api/services', requireAuth, async (req: AuthenticatedRequest, res) =>
       typeof body.privateNetworkId === 'string' ? body.privateNetworkId : null,
     );
 
-    const memLimitMb = Math.max(
-      64,
-      Math.min(2048, Number(body.memLimitMb || template.defaultMemLimitMb)),
-    );
+    const rawSvcMem = body.memLimitMb !== undefined ? Number(body.memLimitMb) : template.defaultMemLimitMb;
+    const memLimitMb = Number.isFinite(rawSvcMem) ? Math.max(64, Math.min(16384, Math.round(rawSvcMem))) : template.defaultMemLimitMb;
     const inputEnv =
       body.envVars && typeof body.envVars === 'object' ? (body.envVars as Record<string, string>) : {};
     const finalEnv = buildServiceEnvWithDefaults(template, inputEnv, domain);
     const resolvedCmd = resolveCommandTemplate(template.commandTemplate, finalEnv);
 
-    const id = `svc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = generateId('svc');
     const now = new Date().toISOString();
 
     db.prepare(
@@ -3286,13 +3437,19 @@ app.delete('/api/services/:id', requireAuth, async (req: AuthenticatedRequest, r
     res.status(403).json({ error: 'شما مجوز حذف این سرویس را ندارید.' });
     return;
   }
-  await removeServiceContainer(row.slug);
+  const removeVolumes = req.query.removeVolumes === '1' || req.query.removeVolumes === 'true';
+  const volResult = await removeServiceContainer(row.slug, { removeVolumes });
   db.prepare("DELETE FROM network_attachments WHERE resource_type = 'service' AND resource_id = ?").run(id);
   db.prepare('DELETE FROM services WHERE id = ?').run(id);
   if (row.caddy_enabled === 1 && row.domain) {
     await syncProjectsToCaddyfile(`حذف مسیر سرویس آماده ${row.slug}`).catch(() => {});
   }
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    volumesKept: volResult.volumesKept,
+    volumesRemoved: volResult.volumesRemoved,
+    warnings: volResult.warnings,
+  });
 });
 
 // Caddyfile Global & Managed Routes (Admin Only for Global Caddyfile Management)
@@ -3600,20 +3757,22 @@ function buildFullBackupPayload(): Record<string, unknown> {
 
 app.get('/api/backup/export', requireAuth, requireAdmin, (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json(buildFullBackupPayload());
+  res.status(400).json({
+    error: 'خروجی پشتیبان بدون رمزنگاری غیرفعال است. از POST /api/backup/export با passphrase حداقل ۸ کاراکتری استفاده کنید.',
+  });
 });
 
 app.post('/api/backup/export', requireAuth, requireAdmin, (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store');
-    const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase.trim() : '';
-    const payload = buildFullBackupPayload();
-    if (passphrase) {
-      const envelope = encryptBackupPayload(payload, passphrase);
-      res.json(envelope);
+    const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : '';
+    if (passphrase.length < 8) {
+      res.status(400).json({ error: 'برای خروجی پشتیبان رمز عبور حداقل ۸ کاراکتری الزامی است.' });
       return;
     }
-    res.json(payload);
+    const payload = buildFullBackupPayload();
+    const envelope = encryptBackupPayload(payload, passphrase);
+    res.json(envelope);
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'خطا در تهیه فایل پشتیبان',
@@ -3655,6 +3814,10 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
       res.status(400).json({ error: 'نسخه یا ساختار فایل پشتیبان پشتیبانی نمی‌شود.' });
       return;
     }
+    if (requestedMode === 'replace' && hasActiveBuild()) {
+      res.status(409).json({ error: 'در حین اجرای بیلد فعال، بازیابی با حالت جایگزینی (replace) مجاز نیست.' });
+      return;
+    }
 
     const now = new Date().toISOString();
     const warnings: string[] = [];
@@ -3688,7 +3851,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
     };
 
     const runRestoreTx = db.transaction(() => {
-      if (requestedMode === 'replace' && data.deploymentTimeoutMinutes !== undefined) {
+      if (data.deploymentTimeoutMinutes !== undefined) {
         if (isValidDeploymentTimeout(data.deploymentTimeoutMinutes)) {
           setSetting(DEPLOYMENT_TIMEOUT_KEY, String(data.deploymentTimeoutMinutes));
         } else {
@@ -3696,6 +3859,10 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         }
       }
       if (schemaVersion === 2 && requestedMode === 'replace') {
+        const previousUsers = db.prepare('SELECT id FROM users').all() as Array<{ id: string }>;
+        for (const u of previousUsers) {
+          revokeUserSessions(u.id);
+        }
         db.prepare('DELETE FROM network_attachments').run();
         db.prepare('DELETE FROM deployments').run();
         db.prepare('DELETE FROM projects').run();
@@ -3717,7 +3884,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
             ? rawU.id.trim()
             : username === 'admin'
               ? 'usr_admin'
-              : `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              : generateId('usr');
         const displayName = String(rawU.displayName || username).trim() || username;
         const role: 'admin' | 'member' =
           id === 'usr_admin' || username === 'admin' || rawU.role === 'admin' ? 'admin' : 'member';
@@ -3803,7 +3970,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         const id =
           typeof rawNet.id === 'string' && rawNet.id.trim()
             ? rawNet.id.trim()
-            : `net_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            : generateId('net');
         const subnet =
           typeof rawNet.subnet === 'string' && rawNet.subnet.trim() && isValidPrivateSubnet(rawNet.subnet)
             ? rawNet.subnet.trim()
@@ -3858,18 +4025,26 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         const id =
           typeof rawSvc.id === 'string' && rawSvc.id.trim()
             ? rawSvc.id.trim()
-            : `svc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            : generateId('svc');
         const port = Number(rawSvc.containerPort || 80);
         const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 80;
         const domain = String(rawSvc.domain || '').trim().toLowerCase();
         const safeDomain = domain && validateDomainString(domain) ? domain : '';
-        const memLimit = Math.max(64, Math.min(2048, Number(rawSvc.memLimitMb || 256)));
+        const rawMemLimit = Number(rawSvc.memLimitMb);
+        const memLimit = Number.isFinite(rawMemLimit) ? Math.max(64, Math.min(16384, Math.round(rawMemLimit))) : 256;
+        const serviceImage = String(rawSvc.image || '').trim();
+        if (!serviceImage || !/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/.test(serviceImage) || serviceImage.includes('..')) {
+          warnings.push(`سرویس «${slug}» ایمیج نامعتبر دارد و نادیده گرفته شد.`);
+          continue;
+        }
         const envObj = cleanEnvMap(rawSvc.envVars);
         const volumes = Array.isArray(rawSvc.volumes)
-          ? rawSvc.volumes.filter(
-              (v): v is { name: string; mountPath: string } =>
-                Boolean(v && typeof v === 'object' && typeof (v as Record<string, unknown>).name === 'string' && typeof (v as Record<string, unknown>).mountPath === 'string'),
-            )
+          ? rawSvc.volumes.filter((v): v is { name: string; mountPath: string } => {
+              if (!v || typeof v !== 'object') return false;
+              const rec = v as Record<string, unknown>;
+              if (typeof rec.name !== 'string' || typeof rec.mountPath !== 'string') return false;
+              return rec.mountPath.startsWith('/') && !rec.mountPath.includes(':') && !rec.mountPath.includes('..');
+            })
           : [];
         const command = Array.isArray(rawSvc.command)
           ? rawSvc.command.map((c) => String(c))
@@ -3887,7 +4062,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           String(rawSvc.templateId || 'custom'),
           String(rawSvc.name || slug),
           slug,
-          String(rawSvc.image || ''),
+          serviceImage,
           String(rawSvc.category || 'app'),
           safePort,
           safeDomain,
@@ -3939,7 +4114,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         const id =
           rawId && !idConflict
             ? rawId
-            : `prj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            : generateId('prj');
 
         const githubToken = typeof rawProj.githubToken === 'string' ? rawProj.githubToken.trim() : '';
         const webhookSecret =
@@ -3976,7 +4151,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           rawProj.caddyEnabled !== false ? 1 : 0,
           String(rawProj.caddyExtraDirectives || ''),
           rawProj.autoDeployWebhook !== false ? 1 : 0,
-          Math.max(0, Math.min(86400, Number(rawProj.pollingIntervalSec ?? 300))),
+          (() => { const n = Number(rawProj.pollingIntervalSec); return Number.isFinite(n) ? Math.max(0, Math.min(86400, Math.round(n))) : (rawProj.autoDeployWebhook === false ? 300 : 0); })(),
           encryptSecret(githubToken),
           encryptSecret(webhookSecret),
           encryptSecret(JSON.stringify(envVarsObj)),
@@ -4033,7 +4208,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         const attId =
           typeof rawAtt.id === 'string' && rawAtt.id.trim()
             ? rawAtt.id.trim()
-            : `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            : generateId('att');
         const info = db
           .prepare(
             `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
@@ -4085,7 +4260,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         const snapId =
           typeof snap.id === 'string' && snap.id.trim()
             ? snap.id.trim()
-            : `snap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            : generateId('snap');
         const info = db
           .prepare(
             `INSERT OR IGNORE INTO caddy_snapshots (id, content, note, applied, created_at)
@@ -4147,10 +4322,9 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         await applyCaddyfile(data.caddyfile, 'بازیابی کامل از فایل پشتیبان سرور');
         counts.caddyfileRestored = true;
       } catch (caddyErr) {
-        setSetting('caddyfile_content', data.caddyfile);
-        counts.caddyfileRestored = true;
+        counts.caddyfileRestored = false;
         warnings.push(
-          `Caddyfile در دیتابیس بازیابی شد اما اعمال زنده روی Caddy با هشدار همراه بود: ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
+          `Caddyfile بازیابی نشد چون اعتبارسنجی یا اعمال زنده آن ناموفق بود: ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
         );
       }
     } else if (counts.projects > 0 || counts.services > 0) {
@@ -4159,7 +4333,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
 
     // Refresh current admin session token so user remains signed in cleanly even after replace mode
     const activeAdmin = db
-      .prepare("SELECT * FROM users WHERE id = ? OR id = 'usr_admin' ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1")
+      .prepare("SELECT * FROM users WHERE (id = ? OR id = 'usr_admin') AND role = 'admin' AND is_active = 1 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1")
       .get(req.authUser?.id || 'usr_admin', req.authUser?.id || 'usr_admin') as UserRow | undefined;
     let refreshedToken: string | undefined;
     let refreshedUser: AuthUser | undefined;

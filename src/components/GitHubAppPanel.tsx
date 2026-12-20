@@ -51,10 +51,7 @@ export function GitHubAppPanel({
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      if (
-        event.origin !== window.location.origin &&
-        !event.origin.endsWith('.run.app')
-      ) {
+      if (event.origin !== window.location.origin) {
         return;
       }
       if (!event.data || typeof event.data !== 'object') return;

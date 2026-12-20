@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { apiFetch, setAuthToken } from './api';
+import { ApiError, apiFetch, setAuthToken, setUnauthorizedHandler } from './api';
 import { AuthGate } from './components/AuthGate';
 import { CaddyPage } from './components/CaddyPage';
 import { ContainersPage } from './components/ContainersPage';
@@ -113,13 +113,25 @@ export default function App() {
       setNetworks(nets);
       setBeszelConfig(beszel.config);
     } catch (err) {
-      if (err instanceof Error && err.message.includes('احراز هویت')) {
+      if (err instanceof ApiError && err.status === 401) {
         setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));
       }
     } finally {
       setLoadingData(false);
     }
   }, [isAdmin]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setProjects([]);
+      setDeployments([]);
+      setNetworks([]);
+      setBeszelConfig(null);
+      setSystemStatus(null);
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   useEffect(() => {
     void checkAuth();
@@ -140,7 +152,10 @@ export default function App() {
 
   useEffect(() => {
     if (!authStatus?.authenticated || !hasActiveDeployment) return;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const [projs, deps] = await Promise.all([
           apiFetch<Project[]>('/api/projects'),
@@ -150,6 +165,8 @@ export default function App() {
         setDeployments(deps);
       } catch {
         // Keep current view resilient during transient polling errors
+      } finally {
+        inFlight = false;
       }
     };
     const timer = window.setInterval(() => {
@@ -173,6 +190,12 @@ export default function App() {
       // Clear local state regardless
     }
     setAuthToken(null);
+    setProjects([]);
+    setDeployments([]);
+    setNetworks([]);
+    setBeszelConfig(null);
+    setSystemStatus(null);
+    setShowPwdModal(false);
     setActiveTab('overview');
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));
   };
@@ -189,6 +212,12 @@ export default function App() {
       });
       setCurrentPassword('');
       setNewPassword('');
+      setShowPwdModal(false);
+      setProjects([]);
+      setDeployments([]);
+      setNetworks([]);
+      setBeszelConfig(null);
+      setSystemStatus(null);
       setAuthToken(null);
       setActiveTab('overview');
       setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));

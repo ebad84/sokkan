@@ -24,7 +24,7 @@ export interface EditableEnvRow extends EnvEntryRow {
 export type EnvImportMode = 'replace' | 'merge';
 
 export function makeEnvRowId(): string {
-  return `env_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return `env_${Date.now()}_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID().slice(0, 8) : Date.now().toString(36)}`;
 }
 
 export function toEditableEnvRows(entries: EnvEntryRow[]): EditableEnvRow[] {

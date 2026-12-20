@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -171,6 +172,19 @@ db.exec(`
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS github_app_states (
+    state TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT 'manifest',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
 `);
 
 function ensureColumn(tableName: 'projects' | 'services' | 'deployments', columnName: string, columnSql: string): void {
@@ -191,6 +205,7 @@ ensureColumn('projects', 'use_ghcr_mirror', 'use_ghcr_mirror INTEGER NOT NULL DE
 ensureColumn('projects', 'docker_run_args_json', "docker_run_args_json TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('projects', 'container_command_json', "container_command_json TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('projects', 'github_installation_id', 'github_installation_id INTEGER NOT NULL DEFAULT 0');
+ensureColumn('projects', 'last_failed_commit_sha', "last_failed_commit_sha TEXT NOT NULL DEFAULT ''");
 ensureColumn('services', 'owner_user_id', "owner_user_id TEXT NOT NULL DEFAULT 'usr_admin'");
 ensureColumn('services', 'private_network_id', 'private_network_id TEXT');
 ensureColumn('deployments', 'current_step', "current_step TEXT NOT NULL DEFAULT ''");
@@ -270,20 +285,24 @@ export function claimAdminPasswordAtomic(passwordHash: string): boolean {
       .prepare('SELECT value FROM settings WHERE key = ?')
       .get('admin_password_hash') as { value: string } | undefined;
     const existingAdminUser = db
-      .prepare("SELECT id FROM users WHERE username = 'admin'")
-      .get() as { id: string } | undefined;
-    if (existing || existingAdminUser) {
+      .prepare("SELECT id, password_hash FROM users WHERE username = 'admin' OR id = 'usr_admin'")
+      .get() as { id: string; password_hash: string } | undefined;
+    if (existing || (existingAdminUser && existingAdminUser.password_hash)) {
       return false;
     }
-    db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run(
-      'admin_password_hash',
-      passwordHash,
-      now,
-    );
     db.prepare(
-      `INSERT INTO users (id, username, display_name, role, password_hash, is_active, created_at, updated_at)
-       VALUES ('usr_admin', 'admin', 'مدیر کل سیستم', 'admin', ?, 1, ?, ?)`,
-    ).run(passwordHash, now, now);
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run('admin_password_hash', passwordHash, now);
+    if (existingAdminUser) {
+      db.prepare('UPDATE users SET password_hash = ?, is_active = 1, role = ?, updated_at = ? WHERE id = ?')
+        .run(passwordHash, 'admin', now, existingAdminUser.id);
+    } else {
+      db.prepare(
+        `INSERT INTO users (id, username, display_name, role, password_hash, is_active, created_at, updated_at)
+         VALUES ('usr_admin', 'admin', 'مدیر کل سیستم', 'admin', ?, 1, ?, ?)`,
+      ).run(passwordHash, now, now);
+    }
     return true;
   });
   return tx();
@@ -355,6 +374,7 @@ export interface ProjectRow {
   actions_compose_file: string;
   use_ghcr_mirror: number;
   github_installation_id: number;
+  last_failed_commit_sha: string;
   private_network_id: string | null;
   created_at: string;
   updated_at: string;
@@ -467,7 +487,7 @@ export function syncPrimaryNetworkAttachment(
   }
   if (nextPrimaryNetworkId) {
     const now = new Date().toISOString();
-    const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = `att_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
     db.prepare(
       `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -476,7 +496,38 @@ export function syncPrimaryNetworkAttachment(
   }
 }
 
+
+export function revokeTokenJti(jti: string, expiresAtMs: number): void {
+  if (!jti) return;
+  db.prepare(
+    'INSERT OR REPLACE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)',
+  ).run(jti, expiresAtMs);
+}
+
+export function isTokenJtiRevoked(jti: string | undefined): boolean {
+  if (!jti) return false;
+  return Boolean(db.prepare('SELECT 1 FROM revoked_tokens WHERE jti = ?').get(jti));
+}
+
+export function pruneOldRecords(): void {
+  const now = Date.now();
+  db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(now);
+  db.prepare('DELETE FROM github_app_states WHERE created_at < ?').run(now - 30 * 60 * 1000);
+  // Keep latest 500 finished deployments
+  db.prepare(
+    `DELETE FROM deployments
+     WHERE status IN ('success', 'failed')
+       AND id NOT IN (SELECT id FROM deployments ORDER BY started_at DESC, rowid DESC LIMIT 500)`,
+  ).run();
+  // Keep latest 50 Caddy snapshots
+  db.prepare(
+    `DELETE FROM caddy_snapshots
+     WHERE id NOT IN (SELECT id FROM caddy_snapshots ORDER BY created_at DESC, rowid DESC LIMIT 50)`,
+  ).run();
+}
+
 syncLegacyAdminUser();
+pruneOldRecords();
 recoverStaleBuilds();
 
 function loadInitialCaddyfile(): string {

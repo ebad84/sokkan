@@ -70,7 +70,7 @@ function readPackageVersion(): string {
   } catch {
     // Fallback below
   }
-  return '1.1.0';
+  return '1.2.5';
 }
 
 function readLocalCommitSha(): string | null {
@@ -108,10 +108,13 @@ export function getLocalVersionInfo(): LocalVersionInfo {
   return cachedLocalInfo;
 }
 
-function normalizeSemver(input: string | null | undefined): [number, number, number] | null {
+function normalizeSemver(input: string | null | undefined): { nums: [number, number, number]; pre: string } | null {
   if (!input) return null;
-  const cleaned = input.trim().replace(/^v/i, '').split('-')[0];
-  const parts = cleaned.split('.');
+  const raw = input.trim().replace(/^v/i, '');
+  const dashIdx = raw.indexOf('-');
+  const core = dashIdx === -1 ? raw : raw.slice(0, dashIdx);
+  const pre = dashIdx === -1 ? '' : raw.slice(dashIdx + 1);
+  const parts = core.split('.');
   if (parts.length < 2 || parts.length > 3) return null;
   const major = Number(parts[0]);
   const minor = Number(parts[1]);
@@ -120,17 +123,20 @@ function normalizeSemver(input: string | null | undefined): [number, number, num
     return null;
   }
   if (major < 0 || minor < 0 || patch < 0) return null;
-  return [major, minor, patch];
+  return { nums: [major, minor, patch], pre };
 }
 
-function compareSemver(a: string, b: string): number | null {
+export function compareSemver(a: string, b: string): number | null {
   const va = normalizeSemver(a);
   const vb = normalizeSemver(b);
   if (!va || !vb) return null;
   for (let i = 0; i < 3; i++) {
-    if (va[i] > vb[i]) return 1;
-    if (va[i] < vb[i]) return -1;
+    if (va.nums[i] > vb.nums[i]) return 1;
+    if (va.nums[i] < vb.nums[i]) return -1;
   }
+  if (!va.pre && vb.pre) return 1;
+  if (va.pre && !vb.pre) return -1;
+  if (va.pre && vb.pre) return va.pre.localeCompare(vb.pre);
   return 0;
 }
 
@@ -238,7 +244,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
             url: sanitizeGitHubUrl(data.html_url) ?? `https://github.com/${local.repo}/commit/${data.sha}`,
           };
         }
-      } else if (commitRes.value.status === 403) {
+      } else if (commitRes.value.status === 403 || commitRes.value.status === 429) {
         commitApiError = 'محدودیت موقت تعداد درخواست‌های API گیتهاب (Rate Limit) فعال شده است؛ چند دقیقه بعد دوباره تلاش کنید.';
       } else {
         commitApiError = `خطای ارتباط با گیتهاب (کد ${commitRes.value.status})`;

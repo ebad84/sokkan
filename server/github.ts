@@ -17,6 +17,9 @@ export function parseGitHubRepoUrl(rawUrl: string): ParsedGitHubRepo {
   }
   const owner = match[1];
   const repo = match[2];
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..' || owner.includes('..') || repo.includes('..')) {
+    throw new Error('نام مالک یا مخزن گیتهاب نامعتبر است.');
+  }
   return {
     owner,
     repo,
@@ -111,7 +114,7 @@ function extractExposePortsFromDockerfile(content: string): number[] {
   return Array.from(new Set(ports));
 }
 
-function extractComposeInfo(content: string): { services: ComposeServiceInfo[]; ports: number[] } {
+export function extractComposeInfo(content: string): { services: ComposeServiceInfo[]; ports: number[] } {
   const services: ComposeServiceInfo[] = [];
   const allPorts: number[] = [];
   try {
@@ -134,8 +137,15 @@ function extractComposeInfo(content: string): { services: ComposeServiceInfo[]; 
             svcPorts.push(p);
           } else if (typeof p === 'string') {
             const parts = p.split(':');
-            const target = Number(parts[parts.length - 1].split('/')[0]);
-            if (Number.isInteger(target) && target > 0) svcPorts.push(target);
+            const targetRaw = parts[parts.length - 1].split('/')[0];
+            const rangeMatch = targetRaw.match(/^(\d+)-(\d+)$/);
+            if (rangeMatch) {
+              const start = Number(rangeMatch[1]);
+              if (Number.isInteger(start) && start > 0 && start <= 65535) svcPorts.push(start);
+            } else {
+              const target = Number(targetRaw);
+              if (Number.isInteger(target) && target > 0 && target <= 65535) svcPorts.push(target);
+            }
           } else if (p && typeof p === 'object' && typeof p.target === 'number') {
             svcPorts.push(p.target);
           }
@@ -176,14 +186,12 @@ export function parseDotEnvEntries(content: string): Array<{ key: string; value:
       if (value.startsWith('"') && value.endsWith('"')) {
         value = value
           .slice(1, -1)
-          .replace(/\\n/g, ' ')
-          .replace(/\\"/g, '"')
-          .replace(/\\\\/g, '\\');
+          .replace(/\\([\\"n])/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch));
       } else if (value.startsWith("'") && value.endsWith("'")) {
         value = value.slice(1, -1);
       }
     }
-    map.set(k, value.replace(/[\r\n]+/g, ' '));
+    map.set(k, value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\0/g, ''));
   }
   return Array.from(map.entries()).map(([key, value]) => ({ key, value }));
 }

@@ -9,6 +9,10 @@ export interface BootstrapOptions {
   panelRepoOrImage: string;
 }
 
+function shQuote(value: string): string {
+  return `'${String(value ?? '').replace(/'/g, `'\\''`)}'`;
+}
+
 export function generateBootstrapScript(opts: BootstrapOptions): string {
   const safeDomain = opts.panelDomain.trim() || ':80';
   const safeEmail = opts.caddyEmail.trim() || 'admin@example.com';
@@ -114,7 +118,7 @@ EOF
 fi
 
 if [ ! -f "\${INSTALL_DIR}/caddy/Caddyfile" ]; then
-  BASIC_AUTH_HASH="\$(sudo docker run --rm caddy:2 caddy hash-password --plaintext "\${BASIC_AUTH_PASS}")"
+  BASIC_AUTH_HASH="\$(printf '%s\\n%s\\n' "\${BASIC_AUTH_PASS}" "\${BASIC_AUTH_PASS}" | sudo docker run --rm -i caddy:2 caddy hash-password)"
   {
     printf '{\\n  email %s\\n  admin 127.0.0.1:2019\\n}\\n\\n' "\${CADDY_EMAIL}"
     printf '%s {\\n  encode zstd gzip\\n\\n' "\${PANEL_DOMAIN}"
@@ -228,30 +232,36 @@ networks:
 export function generatePanelDockerfile(): string {
   return `FROM docker:cli AS dockercli
 
-FROM node:22-bookworm-slim AS builder
+# Bootstrap system CA trust from Node's bundled Mozilla roots before apt uses HTTPS.
+FROM node:22-bookworm-slim AS nodebase
+RUN node -e 'const fs = require("node:fs"); const roots = require("node:tls").rootCertificates; if (!roots.length) throw new Error("Node CA roots are unavailable"); fs.mkdirSync("/etc/ssl/certs", { recursive: true }); fs.writeFileSync("/etc/ssl/certs/ca-certificates.crt", roots.join("\\n") + "\\n");'
+
+FROM nodebase AS builder
 WORKDIR /app
 
 RUN set -eux; \\
-    if ! apt-get update -o Acquire::http::Timeout=10 -o Acquire::Retries=1; then \\
-      sed -i 's|http://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g; s|https://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \\
-      apt-get update; \\
+    sed -i 's|http://deb.debian.org/debian|https://deb.debian.org/debian|g' /etc/apt/sources.list.d/debian.sources; \\
+    if ! apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; then \\
+      sed -i 's|https://deb.debian.org/debian|https://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources; \\
+      apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; \\
     fi; \\
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 make g++; \\
     rm -rf /var/lib/apt/lists/*
 
-COPY package.json ./
-RUN npm install --no-audit --no-fund --legacy-peer-deps
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund --legacy-peer-deps
 
 COPY . .
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
-FROM node:22-bookworm-slim
+FROM nodebase
 WORKDIR /app
 
 RUN set -eux; \\
-    if ! apt-get update -o Acquire::http::Timeout=10 -o Acquire::Retries=1; then \\
-      sed -i 's|http://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g; s|https://deb.debian.org/debian|http://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \\
-      apt-get update; \\
+    sed -i 's|http://deb.debian.org/debian|https://deb.debian.org/debian|g' /etc/apt/sources.list.d/debian.sources; \\
+    if ! apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; then \\
+      sed -i 's|https://deb.debian.org/debian|https://mirror.arvancloud.ir/debian|g' /etc/apt/sources.list.d/debian.sources; \\
+      apt-get update --error-on=any -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1; \\
     fi; \\
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates; \\
     rm -rf /var/lib/apt/lists/*
@@ -263,14 +273,18 @@ COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/l
 COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/server.ts ./server.ts
-COPY --from=builder /app/server ./server
+COPY --from=builder /app/dist-server ./dist-server
 
-ENV NODE_ENV=production \
-    DOCKER_BUILDKIT=1 \
-    COMPOSE_DOCKER_CLI_BUILD=1
+ARG SOKKAN_COMMIT_SHA=unknown
+ENV NODE_ENV=production \\
+    DOCKER_BUILDKIT=1 \\
+    COMPOSE_DOCKER_CLI_BUILD=1 \\
+    SOKKAN_COMMIT_SHA=\${SOKKAN_COMMIT_SHA}
 EXPOSE 3000
 
-CMD ["./node_modules/.bin/tsx", "server.ts"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \\
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "dist-server/server.js"]
 `;
 }

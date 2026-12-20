@@ -1,10 +1,16 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 if (process.env.NODE_ENV === 'production') {
   const session = process.env.SESSION_SECRET?.trim() || '';
-  const data = process.env.DATA_ENCRYPTION_KEY?.trim() || session;
+  const data = process.env.DATA_ENCRYPTION_KEY?.trim() || '';
   if (session.length < 16 || data.length < 16) {
-    throw new Error('Production requires a persistent SESSION_SECRET and a persistent data key (at least 16 characters).');
+    throw new Error('Production requires separate persistent SESSION_SECRET and DATA_ENCRYPTION_KEY (at least 16 characters each).');
+  }
+  if (session === data) {
+    throw new Error('Production requires DATA_ENCRYPTION_KEY to be different from SESSION_SECRET.');
   }
 }
 
@@ -20,11 +26,16 @@ function getSessionKey(): Buffer {
 }
 
 function getDataKey(): Buffer {
-  const envKey = process.env.DATA_ENCRYPTION_KEY?.trim() || process.env.SESSION_SECRET?.trim();
+  const envKey = process.env.DATA_ENCRYPTION_KEY?.trim();
   if (envKey && envKey.length >= 16) {
     return crypto.createHash('sha256').update(envKey).digest();
   }
   return EPHEMERAL_DATA_KEY;
+}
+
+/** Cryptographically random prefixed ID (replaces Math.random). */
+export function generateId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
 export function hashPassword(password: string): string {
@@ -33,18 +44,47 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
 export function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') {
     return false;
   }
   const [, salt, hashHex] = parts;
+  if (!salt || !/^[a-f0-9]+$/i.test(hashHex)) return false;
   const expected = Buffer.from(hashHex, 'hex');
   const actual = crypto.scryptSync(password, salt, 64);
   if (expected.length !== actual.length) {
     return false;
   }
   return crypto.timingSafeEqual(expected, actual);
+}
+
+const DUMMY_PASSWORD_HASH = `scrypt$${crypto.randomBytes(16).toString('hex')}$${crypto.randomBytes(64).toString('hex')}`;
+
+export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt' || !parts[1] || !/^[a-f0-9]+$/i.test(parts[2])) {
+    // Perform dummy derivation to equalize timing when user/hash is missing
+    await scryptAsync(password, DUMMY_PASSWORD_HASH.split('$')[1], 64);
+    return false;
+  }
+  const [, salt, hashHex] = parts;
+  const expected = Buffer.from(hashHex, 'hex');
+  const actual = (await scryptAsync(password, salt, 64)) as Buffer;
+  if (expected.length !== actual.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+export async function burnDummyPasswordCheck(password: string): Promise<void> {
+  await verifyPasswordAsync(password, DUMMY_PASSWORD_HASH);
 }
 
 export function verifyPlainPasscode(input: string, envPasscode: string): boolean {
@@ -54,6 +94,7 @@ export function verifyPlainPasscode(input: string, envPasscode: string): boolean
 }
 
 export interface SessionPayload {
+  jti?: string;
   sessionVersion?: number;
   userId?: string;
   username?: string;
@@ -62,7 +103,11 @@ export interface SessionPayload {
 }
 
 export function signSessionToken(payload: SessionPayload): string {
-  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const fullPayload: SessionPayload = {
+    ...payload,
+    jti: payload.jti || crypto.randomBytes(12).toString('hex'),
+  };
+  const body = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionKey()).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
@@ -81,7 +126,7 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
   try {
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+    if (!parsed || typeof parsed.exp !== 'number' || typeof parsed.role !== 'string' || Date.now() > parsed.exp) {
       return null;
     }
     return parsed;
@@ -106,14 +151,14 @@ export function decryptSecret(stored: string | null | undefined): string {
     return '';
   }
   if (!stored.startsWith('enc1$')) {
-    return '';
+    throw new Error('فرمت داده رمزنگاری‌شده نامعتبر است.');
   }
   const parts = stored.split('$');
   if (parts.length !== 4) {
-    return '';
+    throw new Error('ساختار داده رمزنگاری‌شده ناقص است.');
   }
+  const [, ivHex, tagHex, dataHex] = parts;
   try {
-    const [, ivHex, tagHex, dataHex] = parts;
     const decipher = crypto.createDecipheriv(
       'aes-256-gcm',
       getDataKey(),
@@ -126,7 +171,16 @@ export function decryptSecret(stored: string | null | undefined): string {
     ]);
     return decrypted.toString('utf8');
   } catch {
-    return '';
+    throw new Error('رمزگشایی داده ممکن نیست (احتمالاً DATA_ENCRYPTION_KEY تغییر کرده یا داده آسیب دیده است).');
+  }
+}
+
+/** Safe wrapper when callers explicitly want an empty string + error awareness. */
+export function tryDecryptSecret(stored: string | null | undefined): { value: string; error?: string } {
+  try {
+    return { value: decryptSecret(stored) };
+  } catch (err) {
+    return { value: '', error: err instanceof Error ? err.message : 'خطای رمزگشایی' };
   }
 }
 
@@ -195,13 +249,12 @@ export function encryptBackupPayload(
   payload: Record<string, unknown>,
   passphrase: string,
 ): EncryptedBackupEnvelope {
-  const cleanPass = passphrase.trim();
-  if (cleanPass.length < 6) {
-    throw new Error('رمز رمزنگاری فایل پشتیبان باید حداقل ۶ کاراکتر باشد.');
+  if (passphrase.length < 8) {
+    throw new Error('رمز رمزنگاری فایل پشتیبان باید حداقل ۸ کاراکتر باشد.');
   }
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
-  const key = crypto.scryptSync(cleanPass, salt, 32, { N: 16384, r: 8, p: 1 });
+  const key = crypto.scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 });
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const plaintext = JSON.stringify(payload);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
@@ -224,8 +277,7 @@ export function decryptBackupPayload(
   envelope: EncryptedBackupEnvelope,
   passphrase: string,
 ): Record<string, unknown> {
-  const cleanPass = passphrase.trim();
-  if (!cleanPass) {
+  if (!passphrase) {
     throw new Error('این فایل پشتیبان رمزنگاری شده است. لطفاً رمز بازگشایی بکاپ را وارد کنید.');
   }
   try {
@@ -233,7 +285,7 @@ export function decryptBackupPayload(
     const iv = Buffer.from(envelope.iv, 'hex');
     const tag = Buffer.from(envelope.tag, 'hex');
     const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
-    const key = crypto.scryptSync(cleanPass, salt, 32, { N: 16384, r: 8, p: 1 });
+    const key = crypto.scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 });
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
@@ -249,4 +301,3 @@ export function decryptBackupPayload(
     throw new Error('رمز بازگشایی فایل پشتیبان نادرست است یا فایل آسیب دیده است.');
   }
 }
-

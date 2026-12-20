@@ -55,7 +55,16 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   assert.deepEqual((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 0 }, admin)).data, { timeoutMinutes: 0 });
   assert.deepEqual((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 120 }, admin)).data, { timeoutMinutes: 120 });
   assert.deepEqual((await request('/api/settings/deployment', 'GET', undefined, admin)).data, { timeoutMinutes: 120 });
-  assert.equal((await request('/api/backup/export', 'GET', undefined, admin)).data.deploymentTimeoutMinutes, 120);
+  assert.equal((await request('/api/backup/export', 'GET', undefined, admin)).status, 400, 'plaintext GET backup export must be disabled');
+  assert.equal((await request('/api/backup/export', 'POST', {}, admin)).status, 400, 'backup export must require passphrase');
+  const exportEncrypted = async (tok: string) => {
+    const res = await request('/api/backup/export', 'POST', { passphrase: 'Backup-Password-123!' }, tok);
+    assert.equal(res.status, 200);
+    const { decryptBackupPayload } = await import('../server/crypto.ts');
+    return decryptBackupPayload(res.data, 'Backup-Password-123!') as any;
+  };
+  assert.equal((await exportEncrypted(admin)).deploymentTimeoutMinutes, 120);
+  assert.equal((await request('/api/projects', 'POST', { repoUrl: 'example/panel', slug: 'panel', caddyEnabled: false }, admin)).status, 400, 'reserved slug must be rejected');
   assert.equal((await request('/api/github/app/repos', 'GET', undefined, member)).status, 403);
   assert.equal((await request('/api/github/app/branches', 'GET', undefined, member)).status, 403);
   assert.equal((await request('/api/projects', 'POST', { repoUrl: 'example/test', buildMode: 'compose' }, member)).status, 403);
@@ -70,7 +79,7 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {nodeBuildCommand:''}, admin)).status, 400);
   assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {deployStrategy:'github_actions'}, admin)).status, 400);
   assert.equal((await request(`/api/projects/${nodeId}`, 'PATCH', {buildMode:'compose'}, admin)).status, 400);
-  assert.equal((await request('/api/backup/export', 'GET', undefined, admin)).data.projects.find((p: any)=>p.id===nodeId).nodeBuildCommand, 'npm run build:prod');
+  assert.equal((await exportEncrypted(admin)).projects.find((p: any)=>p.id===nodeId).nodeBuildCommand, 'npm run build:prod');
   const project = await request('/api/projects', 'POST', { repoUrl: 'example/test', buildMode: 'dockerfile', caddyEnabled: false }, admin);
   assert.equal(project.status, 201);
   const projectId = project.data.project.id;
@@ -80,7 +89,7 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   assert.equal(composeProject.data.project.composeWebService, 'api');
   assert.equal((await request(`/api/projects/${composeId}`, 'PATCH', {composeWebService:'../bad'}, admin)).status, 400);
   assert.equal((await request(`/api/projects/${composeId}`, 'PATCH', {composeWebService:'web'}, admin)).data.composeWebService, 'web');
-  assert.equal((await request('/api/backup/export', 'GET', undefined, admin)).data.projects.find((p: any)=>p.id===composeId).composeWebService, 'web');
+  assert.equal((await exportEncrypted(admin)).projects.find((p: any)=>p.id===composeId).composeWebService, 'web');
   const preserved = path.join(dir, 'workspaces', 'compose-demo');
   await mkdir(preserved, {recursive:true});
   await writeFile(path.join(preserved,'database.sqlite'), 'keep me');
@@ -118,12 +127,12 @@ test('API enforces permissions and revokes sessions', { timeout: 30000 }, async 
   const newAdmin = (await request('/api/auth/login', 'POST', { username: 'admin', password: 'Admin-new-pass-123' })).data.token as string;
   const backedProject = await request('/api/projects', 'POST', {repoUrl:'example/compose-backup', buildMode:'compose', composeWebService:'api', caddyEnabled:false}, newAdmin);
   assert.equal(backedProject.status, 201);
-  const backup = (await request('/api/backup/export', 'GET', undefined, newAdmin)).data;
+  const backup = (await request('/api/backup/export', 'POST', { passphrase: 'Backup-Password-123!' }, newAdmin)).data;
   assert.equal((await request('/api/settings/deployment', 'PATCH', { timeoutMinutes: 30 }, newAdmin)).status, 200);
-  const restored = await request('/api/backup/import', 'POST', { backup, mode: 'replace' }, newAdmin);
+  const restored = await request('/api/backup/import', 'POST', { backup, passphrase: 'Backup-Password-123!', mode: 'replace' }, newAdmin);
   assert.equal(restored.status, 200);
   assert.equal((await request('/api/settings/deployment', 'GET', undefined, restored.data.token)).data.timeoutMinutes, 120);
-  const restoredBackup = (await request('/api/backup/export', 'GET', undefined, restored.data.token)).data;
+  const restoredBackup = await exportEncrypted(restored.data.token);
   assert.equal(restoredBackup.projects.find((p: any) => p.slug === 'compose-backup').composeWebService, 'api');
   assert.equal(restoredBackup.projects.find((p: any) => p.slug === 'node').nodeBuildCommand, 'npm run build:prod');
   assert.equal(restoredBackup.projects.find((p: any) => p.slug === 'node').buildMode, 'nodejs');

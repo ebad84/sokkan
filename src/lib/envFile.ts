@@ -14,12 +14,15 @@ export function isValidEnvKey(key: string): boolean {
  * Quotes only when value has leading/trailing whitespace or contains quotes.
  */
 export function formatEnvValue(rawValue: string): string {
-  const cleaned = String(rawValue ?? '').replace(/[\r\n]+/g, ' ');
+  const cleaned = String(rawValue ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\0/g, '');
   if (cleaned === '') return '';
   const needsQuotes =
-    /^\s|\s$/.test(cleaned) || cleaned.includes('"') || cleaned.includes("'");
+    /^\s|\s$/.test(cleaned) || cleaned.includes('"') || cleaned.includes("'") || cleaned.includes('\n');
   if (!needsQuotes) return cleaned;
-  const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escaped = cleaned
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n');
   return `"${escaped}"`;
 }
 
@@ -51,15 +54,13 @@ export function parseEnvText(raw: string): EnvEntryRow[] {
       if (value.startsWith('"') && value.endsWith('"')) {
         value = value
           .slice(1, -1)
-          .replace(/\\n/g, ' ')
-          .replace(/\\"/g, '"')
-          .replace(/\\\\/g, '\\');
+          .replace(/\\([\\"n])/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch));
       } else if (value.startsWith("'") && value.endsWith("'")) {
         value = value.slice(1, -1);
       }
     }
 
-    ordered.set(key, value.replace(/[\r\n]+/g, ' '));
+    ordered.set(key, value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\0/g, ''));
   }
 
   return Array.from(ordered.entries()).map(([key, value]) => ({ key, value }));
@@ -77,7 +78,7 @@ export function rowsToEnvRecord(rows: EnvEntryRow[]): Record<string, string> {
   for (const row of rows) {
     const k = row.key.trim();
     if (!ENV_KEY_REGEX.test(k)) continue;
-    out[k] = String(row.value ?? '').replace(/[\r\n]+/g, ' ');
+    out[k] = String(row.value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\0/g, '');
   }
   return out;
 }

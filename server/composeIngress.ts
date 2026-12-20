@@ -17,7 +17,13 @@ export function selectComposeWebService(model: ComposeModel, requested: string):
 }
 
 /** Generate an additional Compose file; do not edit the user's Compose file. */
-export function createComposeIngressOverride(model: ComposeModel, service: string, networkName: string, alias: string): string {
+export function createComposeIngressOverride(
+  model: ComposeModel,
+  service: string,
+  networkName: string,
+  alias: string,
+  groupAdd?: number,
+): string {
   if (!/^[A-Za-z0-9_.-]+$/.test(networkName) || !/^[A-Za-z0-9_.-]+$/.test(alias)) {
     throw new Error('نام شبکه یا نام مستعار نامعتبر است.');
   }
@@ -39,5 +45,12 @@ export function createComposeIngressOverride(model: ComposeModel, service: strin
   const additions: Record<string, unknown> = {};
   if (hadDefault && key !== 'default') additions.default = {};
   additions[key] = { aliases: [alias] };
-  return stringify({ services: { [service]: { networks: additions } }, ...(Object.keys(newNetworks).length ? { networks: newNetworks } : {}) });
+  const serviceOverride: Record<string, unknown> = { networks: additions };
+  if (typeof groupAdd === 'number' && Number.isInteger(groupAdd) && groupAdd >= 1000 && groupAdd <= 65535) {
+    serviceOverride.group_add = [groupAdd];
+  }
+  return stringify({
+    services: { [service]: serviceOverride },
+    ...(Object.keys(newNetworks).length ? { networks: newNetworks } : {}),
+  });
 }

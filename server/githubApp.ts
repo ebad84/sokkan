@@ -3,6 +3,7 @@ import {
   decryptSecret,
   encryptSecret,
   generateRandomHex,
+  tryDecryptSecret,
   verifyGitHubSignature,
 } from './crypto.ts';
 import { db, type GitHubAppRow } from './db.ts';
@@ -56,14 +57,54 @@ export interface GitHubAppBackupRecord {
   installations: GitHubAppInstallationSummary[];
 }
 
-interface PendingManifestState {
+const MANIFEST_STATE_TTL_MS = 15 * 60 * 1000;
+
+export interface StoredGitHubAppState {
+  state: string;
   userId: string;
   baseUrl: string;
+  purpose: string;
   createdAt: number;
 }
 
-const pendingManifestStates = new Map<string, PendingManifestState>();
-const MANIFEST_STATE_TTL_MS = 15 * 60 * 1000;
+export function createGitHubAppState(opts: {
+  userId: string;
+  baseUrl: string;
+  purpose?: 'manifest' | 'install';
+}): string {
+  pruneExpiredStates();
+  const state = generateRandomHex(24);
+  db.prepare(
+    'INSERT INTO github_app_states (state, user_id, base_url, purpose, created_at) VALUES (?, ?, ?, ?, ?)',
+  ).run(state, opts.userId, opts.baseUrl, opts.purpose ?? 'manifest', Date.now());
+  return state;
+}
+
+export function consumeGitHubAppState(
+  state: string,
+  expectedPurpose?: 'manifest' | 'install',
+  expectedUserId?: string,
+): StoredGitHubAppState | null {
+  pruneExpiredStates();
+  const clean = state.trim();
+  if (!clean) return null;
+  const row = db
+    .prepare('SELECT state, user_id, base_url, purpose, created_at FROM github_app_states WHERE state = ?')
+    .get(clean) as
+    | { state: string; user_id: string; base_url: string; purpose: string; created_at: number }
+    | undefined;
+  if (!row) return null;
+  if (expectedPurpose && row.purpose !== expectedPurpose) return null;
+  if (expectedUserId && row.user_id !== expectedUserId) return null;
+  db.prepare('DELETE FROM github_app_states WHERE state = ?').run(clean);
+  return {
+    state: row.state,
+    userId: row.user_id,
+    baseUrl: row.base_url,
+    purpose: row.purpose,
+    createdAt: row.created_at,
+  };
+}
 
 interface CachedInstallationToken {
   token: string;
@@ -81,11 +122,7 @@ const GITHUB_API_HEADERS_BASE = {
 
 function pruneExpiredStates(): void {
   const cutoff = Date.now() - MANIFEST_STATE_TTL_MS;
-  for (const [k, v] of pendingManifestStates.entries()) {
-    if (v.createdAt < cutoff) {
-      pendingManifestStates.delete(k);
-    }
-  }
+  db.prepare('DELETE FROM github_app_states WHERE created_at < ?').run(cutoff);
 }
 
 export function sanitizeGitHubAppSlug(raw: unknown): string {
@@ -235,11 +272,10 @@ export function createManifestRequest(opts: {
     appName = `sokkan-${generateRandomHex(3)}`;
   }
 
-  const state = generateRandomHex(24);
-  pendingManifestStates.set(state, {
+  const state = createGitHubAppState({
     userId: opts.userId,
     baseUrl,
-    createdAt: Date.now(),
+    purpose: 'manifest',
   });
 
   const callbackUrl = `${baseUrl}/api/github/app/callback`;
@@ -284,15 +320,15 @@ export function createManifestRequest(opts: {
 export async function completeManifestCallback(
   code: string,
   state: string,
-): Promise<{ status: GitHubAppPublicStatus; installUrl: string }> {
-  pruneExpiredStates();
+  actorUserId?: string,
+): Promise<{ status: GitHubAppPublicStatus; installUrl: string; baseUrl: string; installState: string }> {
   const cleanState = state.trim();
   const cleanCode = code.trim();
 
-  if (!cleanState || !pendingManifestStates.has(cleanState)) {
+  const storedState = consumeGitHubAppState(cleanState, 'manifest', actorUserId);
+  if (!storedState) {
     throw new Error('نشست امنیتی اتصال گیتهاب منقضی شده یا نامعتبر است. لطفاً دوباره روی دکمه اتصال کلیک کنید.');
   }
-  pendingManifestStates.delete(cleanState);
 
   if (!/^[A-Za-z0-9_-]{8,128}$/.test(cleanCode)) {
     throw new Error('کد تایید برگشتی از گیتهاب نامعتبر است.');
@@ -333,13 +369,16 @@ export async function completeManifestCallback(
     throw new Error('پاسخ دریافتی از گیتهاب ناقص بود.');
   }
 
+  const existingApp = getStoredGitHubApp();
+  const preservedInstallationsJson =
+    existingApp && existingApp.app_id === appId ? existingApp.installations_json || '[]' : '[]';
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO github_apps (
       id, app_id, slug, name, owner_login, html_url, client_id,
       client_secret_enc, webhook_secret_enc, private_key_enc,
       installations_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       app_id = excluded.app_id,
       slug = excluded.slug,
@@ -350,7 +389,7 @@ export async function completeManifestCallback(
       client_secret_enc = excluded.client_secret_enc,
       webhook_secret_enc = excluded.webhook_secret_enc,
       private_key_enc = excluded.private_key_enc,
-      installations_json = '[]',
+      installations_json = excluded.installations_json,
       updated_at = excluded.updated_at`,
   ).run(
     PRIMARY_APP_ROW_ID,
@@ -363,15 +402,23 @@ export async function completeManifestCallback(
     encryptSecret(String(data.client_secret || '')),
     encryptSecret(String(data.webhook_secret || '')),
     encryptSecret(pem),
+    preservedInstallationsJson,
     now,
     now,
   );
 
   installationTokenCache.clear();
+  const installState = createGitHubAppState({
+    userId: storedState.userId,
+    baseUrl: storedState.baseUrl,
+    purpose: 'install',
+  });
   const status = getGitHubAppPublicStatus();
   return {
     status,
-    installUrl: `https://github.com/apps/${slug}/installations/new`,
+    installUrl: `https://github.com/apps/${slug}/installations/new?state=${encodeURIComponent(installState)}`,
+    baseUrl: storedState.baseUrl,
+    installState,
   };
 }
 
@@ -580,12 +627,7 @@ export async function resolveGitHubTokenForRepo(
     candidateIds.push(ownerMatch.id);
   }
 
-  for (const inst of status.installations) {
-    if (!candidateIds.includes(inst.id)) {
-      candidateIds.push(inst.id);
-    }
-  }
-
+  // Do NOT blindly fall back to an unrelated installation owned by another user/org.
   for (const instId of candidateIds) {
     try {
       const token = await getInstallationAccessToken(instId);
@@ -622,7 +664,7 @@ export async function listGitHubAppRepositories(): Promise<GitHubAppRepoItem[]> 
   for (const inst of status.installations) {
     try {
       const token = await getInstallationAccessToken(inst.id);
-      for (let page = 1; page <= 3; page++) {
+      for (let page = 1; page <= 10; page++) {
         const res = await fetch(
           `https://api.github.com/installation/repositories?per_page=100&page=${page}`,
           {
@@ -683,7 +725,16 @@ export async function listGitHubRepoBranches(
   repo: string,
   installationId?: number,
 ): Promise<string[]> {
-  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) {
+  if (
+    !/^[A-Za-z0-9_.-]+$/.test(owner) ||
+    !/^[A-Za-z0-9_.-]+$/.test(repo) ||
+    owner === '.' ||
+    owner === '..' ||
+    owner.includes('..') ||
+    repo === '.' ||
+    repo === '..' ||
+    repo.includes('..')
+  ) {
     throw new Error('نام مالک یا مخزن نامعتبر است.');
   }
   const resolved = await resolveGitHubTokenForRepo(owner, undefined, installationId);
@@ -710,8 +761,8 @@ export async function listGitHubRepoBranches(
 export function verifyGitHubAppWebhook(rawBody: Buffer, signatureHeader: string): boolean {
   const row = getStoredGitHubApp();
   if (!row) return false;
-  const secret = decryptSecret(row.webhook_secret_enc);
-  if (!secret) return false;
+  const { value: secret, error } = tryDecryptSecret(row.webhook_secret_enc);
+  if (error || !secret) return false;
   return verifyGitHubSignature(rawBody, signatureHeader, secret);
 }
 

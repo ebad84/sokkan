@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -32,11 +33,18 @@ export function getCaddyfileDiskPath(): string | null {
 }
 
 export function getCaddyAdminUrl(): string | null {
-  const raw = process.env.CADDY_ADMIN_URL?.trim();
-  if (raw) {
-    return raw.replace(/\/+$/, '');
+  if (Object.prototype.hasOwnProperty.call(process.env, 'CADDY_ADMIN_URL')) {
+    const raw = (process.env.CADDY_ADMIN_URL ?? '').trim();
+    return raw ? raw.replace(/\/+$/, '') : null;
   }
   return 'http://127.0.0.1:2019';
+}
+
+export function getCaddyContainerConfigPath(diskPath: string | null): string {
+  const explicit = process.env.CADDY_CONTAINER_CONFIG_PATH?.trim();
+  if (explicit) return explicit;
+  const filename = diskPath ? path.basename(diskPath) : 'Caddyfile';
+  return path.posix.join('/etc/caddy', filename);
 }
 
 export function getCaddyContainerName(): string {
@@ -46,16 +54,28 @@ export function getCaddyContainerName(): string {
 
 export type CaddyMode = 'admin_api' | 'docker_exec' | 'cli' | 'none';
 
-export async function isCaddyAvailable(): Promise<{ reachable: boolean; mode: CaddyMode }> {
+let caddyStatusCache: { value: { reachable: boolean; mode: CaddyMode }; expiresAt: number } | null = null;
+const CADDY_STATUS_CACHE_TTL_MS = 15_000;
+
+export function invalidateCaddyStatusCache(): void {
+  caddyStatusCache = null;
+}
+
+export async function isCaddyAvailable(options?: { bypassCache?: boolean }): Promise<{ reachable: boolean; mode: CaddyMode }> {
+  const now = Date.now();
+  if (!options?.bypassCache && caddyStatusCache && caddyStatusCache.expiresAt > now) {
+    return caddyStatusCache.value;
+  }
+  const cacheAndReturn = (value: { reachable: boolean; mode: CaddyMode }) => {
+    caddyStatusCache = { value, expiresAt: Date.now() + CADDY_STATUS_CACHE_TTL_MS };
+    return value;
+  };
   const adminUrl = getCaddyAdminUrl();
   if (adminUrl) {
     try {
-      const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), 1500);
-      const res = await fetch(`${adminUrl}/config/`, { signal: controller.signal });
-      clearTimeout(t);
+      const res = await fetch(`${adminUrl}/config/`, { signal: AbortSignal.timeout(1500) });
       if (res.ok || res.status === 404) {
-        return { reachable: true, mode: 'admin_api' };
+        return cacheAndReturn({ reachable: true, mode: 'admin_api' });
       }
     } catch {
       // Fallback to Docker Exec / CLI check
@@ -64,23 +84,96 @@ export async function isCaddyAvailable(): Promise<{ reachable: boolean; mode: Ca
   try {
     const containerName = getCaddyContainerName();
     await execFileAsync('docker', ['exec', containerName, 'caddy', 'version'], { timeout: 2500 });
-    return { reachable: true, mode: 'docker_exec' };
+    return cacheAndReturn({ reachable: true, mode: 'docker_exec' });
   } catch {
     // Fallback to local Caddy CLI check
   }
   try {
     await execFileAsync('caddy', ['version'], { timeout: 1500 });
-    return { reachable: true, mode: 'cli' };
+    return cacheAndReturn({ reachable: true, mode: 'cli' });
   } catch {
-    return { reachable: false, mode: 'none' };
+    return cacheAndReturn({ reachable: false, mode: 'none' });
   }
 }
 
 export function validateDomainString(domain: string): boolean {
   const trimmed = domain.trim();
-  if (!trimmed) return false;
-  // Allow hostnames, wildcards, or :port patterns without whitespace/braces/semicolons
-  return /^[a-zA-Z0-9.*:_-]+$/.test(trimmed) && !trimmed.includes('..');
+  if (!trimmed || trimmed.length > 253) return false;
+  if (/\s/.test(trimmed)) return false;
+  if (trimmed.includes('..') || trimmed.startsWith('.') || trimmed.endsWith('.')) return false;
+  if (trimmed.includes('://') || trimmed.includes('/') || trimmed.includes('{') || trimmed.includes('}')) return false;
+  // Reject bare wildcards or bare port catch-alls (e.g. "*", ":80", ":443")
+  if (trimmed === '*' || trimmed.startsWith(':')) return false;
+  // Split optional :port suffix
+  const portMatch = trimmed.match(/^(.+):(\d{1,5})$/);
+  const host = portMatch ? portMatch[1] : trimmed;
+  if (portMatch) {
+    const port = Number(portMatch[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (port === 80 || port === 443) {
+      // Allow explicit host:80 / host:443 only when host is a real hostname (already checked non-empty)
+    }
+  }
+  // Wildcard only allowed as leading "*." on a valid domain with at least two remaining labels
+  const withoutWildcard = host.startsWith('*.') ? host.slice(2) : host;
+  if (withoutWildcard.includes('*')) return false;
+  if (!withoutWildcard || withoutWildcard.startsWith('.') || withoutWildcard.endsWith('.')) return false;
+  const labels = withoutWildcard.split('.');
+  if (labels.some((l) => !l || l.length > 63 || !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$/.test(l))) {
+    return false;
+  }
+  // Require at least one dot for non-localhost domains
+  if (labels.length < 2 && withoutWildcard.toLowerCase() !== 'localhost') {
+    return false;
+  }
+  return true;
+}
+
+export function extractManualCaddyDomains(caddyfileContent: string): string[] {
+  if (!caddyfileContent) return [];
+  let outside = caddyfileContent;
+  const beginIdx = outside.indexOf(BEGIN_MARKER);
+  const endIdx = outside.indexOf(END_MARKER);
+  if (beginIdx !== -1 && endIdx !== -1 && endIdx > beginIdx) {
+    outside = outside.slice(0, beginIdx) + '\n' + outside.slice(endIdx + END_MARKER.length);
+  }
+  const domains: string[] = [];
+  let depth = 0;
+  for (const rawLine of outside.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    if (depth === 0 && line.endsWith('{')) {
+      const header = line.slice(0, -1).trim();
+      if (header && !header.startsWith('(') && !header.startsWith(':')) {
+        for (const token of header.split(/[,\s]+/)) {
+          const clean = token.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+          if (clean) domains.push(clean);
+        }
+      }
+    }
+    for (const ch of line) {
+      if (ch === '{') depth += 1;
+      else if (ch === '}') depth = Math.max(0, depth - 1);
+    }
+  }
+  return domains;
+}
+
+export function findManualCaddyDomainConflict(domain: string, caddyfileContent: string): string | null {
+  const target = domain.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!target) return null;
+  const targetHost = target.replace(/:\d+$/, '');
+  const manualDomains = extractManualCaddyDomains(caddyfileContent);
+  for (const m of manualDomains) {
+    const mHost = m.replace(/:\d+$/, '');
+    if (m === target || mHost === targetHost) {
+      return m;
+    }
+    if (mHost.startsWith('*.') && targetHost.endsWith(mHost.slice(1))) {
+      return m;
+    }
+  }
+  return null;
 }
 
 export function renderManagedRoutesBlock(
@@ -220,9 +313,10 @@ export async function validateCaddyfile(
     const containerName = getCaddyContainerName();
     const diskPath = getCaddyfileDiskPath();
     if (diskPath && fs.existsSync(path.dirname(diskPath))) {
-      const tmpName = `.Caddyfile.validate.${Date.now()}.tmp`;
+      const tmpName = `.Caddyfile.validate.${crypto.randomBytes(6).toString('hex')}.tmp`;
       const hostTmpPath = path.join(path.dirname(diskPath), tmpName);
-      const containerTmpPath = path.posix.join('/etc/caddy', tmpName);
+      const containerDir = path.posix.dirname(getCaddyContainerConfigPath(diskPath));
+      const containerTmpPath = path.posix.join(containerDir, tmpName);
       try {
         fs.writeFileSync(hostTmpPath, content, 'utf8');
         await execFileAsync(
@@ -246,7 +340,7 @@ export async function validateCaddyfile(
   }
 
   if (caddyStatus.reachable && caddyStatus.mode === 'cli') {
-    const tmpPath = path.join('/tmp', `caddy-validate-${Date.now()}.Caddyfile`);
+    const tmpPath = path.join('/tmp', `caddy-validate-${crypto.randomBytes(6).toString('hex')}.Caddyfile`);
     try {
       fs.writeFileSync(tmpPath, content, 'utf8');
       await execFileAsync('caddy', ['validate', '--config', tmpPath, '--adapter', 'caddyfile'], {
@@ -269,6 +363,33 @@ export async function validateCaddyfile(
   return { valid: true, errors: [], validatedBy: 'syntax_checker' };
 }
 
+function writeFileAtomic(filePath: string, content: string): void {
+  const dir = path.dirname(filePath);
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o644 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+let caddyApplyQueue: Promise<unknown> = Promise.resolve();
+
+function withCaddyApplyLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = caddyApplyQueue.then(fn, fn);
+  caddyApplyQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 export async function applyCaddyfile(
   content: string,
   note = 'به‌روزرسانی دستی Caddyfile',
@@ -279,83 +400,103 @@ export async function applyCaddyfile(
   snapshotId: string;
   message: string;
 }> {
-  const validation = await validateCaddyfile(content);
-  if (!validation.valid) {
-    throw new Error(validation.errors.join(' | '));
-  }
-
-  const prevContent = getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
-  const diskPath = getCaddyfileDiskPath();
-  let appliedToLiveCaddy = false;
-
-  if (diskPath) {
-    const parent = path.dirname(diskPath);
-    if (fs.existsSync(parent)) {
-      fs.writeFileSync(diskPath, content, 'utf8');
+  return withCaddyApplyLock(async () => {
+    const validation = await validateCaddyfile(content);
+    if (!validation.valid) {
+      throw new Error(validation.errors.join(' | '));
     }
-  }
 
-  const caddyStatus = await isCaddyAvailable();
-  if (caddyStatus.reachable && caddyStatus.mode === 'admin_api') {
-    const adminUrl = getCaddyAdminUrl();
-    if (adminUrl) {
-      const res = await fetch(`${adminUrl}/load`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/caddyfile' },
-        body: content,
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) {
-        const errText = await res.text();
-        if (diskPath && fs.existsSync(path.dirname(diskPath))) {
-          fs.writeFileSync(diskPath, prevContent, 'utf8');
-        }
-        throw new Error(`بارگذاری تنظیمات در Caddy با خطا مواجه شد و بازگردانی شد: ${errText}`);
+    const diskPath = getCaddyfileDiskPath();
+    const prevDiskContent =
+      diskPath && fs.existsSync(diskPath) ? fs.readFileSync(diskPath, 'utf8') : null;
+    const prevContent = prevDiskContent ?? getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
+    let appliedToLiveCaddy = false;
+    let wroteDisk = false;
+
+    if (diskPath) {
+      const parent = path.dirname(diskPath);
+      if (fs.existsSync(parent)) {
+        writeFileAtomic(diskPath, content);
+        wroteDisk = true;
       }
-      appliedToLiveCaddy = true;
     }
-  } else if (caddyStatus.reachable && caddyStatus.mode === 'docker_exec' && diskPath) {
-    const containerName = getCaddyContainerName();
-    try {
-      await execFileAsync(
-        'docker',
-        ['exec', containerName, 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'],
-        { timeout: 10000 },
-      );
-      appliedToLiveCaddy = true;
-    } catch (err) {
-      fs.writeFileSync(diskPath, prevContent, 'utf8');
-      const msg = formatExecError(err, 'خطا در reload کردن کانتینر Caddy');
-      throw new Error(`خطا در اعمال Caddyfile روی کانتینر Caddy و بازگشت خودکار به نسخه قبلی: ${msg}`);
-    }
-  } else if (caddyStatus.reachable && caddyStatus.mode === 'cli' && diskPath) {
-    try {
-      await execFileAsync('caddy', ['reload', '--config', diskPath, '--adapter', 'caddyfile'], {
-        timeout: 8000,
-      });
-      appliedToLiveCaddy = true;
-    } catch (err) {
-      fs.writeFileSync(diskPath, prevContent, 'utf8');
-      const msg = formatExecError(err, 'خطا در reload کردن Caddy');
-      throw new Error(`خطا در اعمال Caddyfile و بازگشت خودکار به نسخه قبلی: ${msg}`);
-    }
-  }
 
-  setSetting('caddyfile_content', content);
-  const snapshotId = `snap_${Date.now()}`;
-  db.prepare(
-    'INSERT INTO caddy_snapshots (id, content, note, applied, created_at) VALUES (?, ?, ?, ?, ?)',
-  ).run(snapshotId, content, note, appliedToLiveCaddy ? 1 : 0, new Date().toISOString());
+    const rollbackDisk = () => {
+      if (wroteDisk && diskPath && fs.existsSync(path.dirname(diskPath))) {
+        try {
+          writeFileAtomic(diskPath, prevContent);
+        } catch (rollbackErr) {
+          console.warn('[caddy] rollback write failed:', rollbackErr instanceof Error ? rollbackErr.message : rollbackErr);
+        }
+      }
+    };
 
-  return {
-    ok: true,
-    appliedToLiveCaddy,
-    validatedBy: validation.validatedBy,
-    snapshotId,
-    message: appliedToLiveCaddy
-      ? 'تغییرات روی Caddy زنده سرور با موفقیت اعمال و Reload شد.'
-      : 'تنظیمات فقط در فایل و دیتابیس ذخیره شد (اتصال به Caddy زنده برقرار نبود — روی سرور با docker exec caddy caddy reload اعمال کنید).',
-  };
+    const caddyStatus = await isCaddyAvailable({ bypassCache: true });
+    if (caddyStatus.reachable && caddyStatus.mode === 'admin_api') {
+      const adminUrl = getCaddyAdminUrl();
+      if (adminUrl) {
+        try {
+          const res = await fetch(`${adminUrl}/load`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/caddyfile' },
+            body: content,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) {
+            const errText = await res.text();
+            rollbackDisk();
+            throw new Error(`بارگذاری تنظیمات در Caddy با خطا مواجه شد و بازگردانی شد: ${errText}`);
+          }
+          appliedToLiveCaddy = true;
+        } catch (err) {
+          rollbackDisk();
+          throw err;
+        }
+      }
+    } else if (caddyStatus.reachable && caddyStatus.mode === 'docker_exec' && diskPath) {
+      const containerName = getCaddyContainerName();
+      const containerConfigPath = getCaddyContainerConfigPath(diskPath);
+      try {
+        await execFileAsync(
+          'docker',
+          ['exec', containerName, 'caddy', 'reload', '--config', containerConfigPath, '--adapter', 'caddyfile'],
+          { timeout: 10000 },
+        );
+        appliedToLiveCaddy = true;
+      } catch (err) {
+        rollbackDisk();
+        const msg = formatExecError(err, 'خطا در reload کردن کانتینر Caddy');
+        throw new Error(`خطا در اعمال Caddyfile روی کانتینر Caddy و بازگشت خودکار به نسخه قبلی: ${msg}`);
+      }
+    } else if (caddyStatus.reachable && caddyStatus.mode === 'cli' && diskPath) {
+      try {
+        await execFileAsync('caddy', ['reload', '--config', diskPath, '--adapter', 'caddyfile'], {
+          timeout: 8000,
+        });
+        appliedToLiveCaddy = true;
+      } catch (err) {
+        rollbackDisk();
+        const msg = formatExecError(err, 'خطا در reload کردن Caddy');
+        throw new Error(`خطا در اعمال Caddyfile و بازگشت خودکار به نسخه قبلی: ${msg}`);
+      }
+    }
+
+    setSetting('caddyfile_content', content);
+    const snapshotId = `snap_${crypto.randomBytes(6).toString('hex')}`;
+    db.prepare(
+      'INSERT INTO caddy_snapshots (id, content, note, applied, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(snapshotId, content, note, appliedToLiveCaddy ? 1 : 0, new Date().toISOString());
+
+    return {
+      ok: true,
+      appliedToLiveCaddy,
+      validatedBy: validation.validatedBy,
+      snapshotId,
+      message: appliedToLiveCaddy
+        ? 'تغییرات روی Caddy زنده سرور با موفقیت اعمال و Reload شد.'
+        : 'تنظیمات فقط در فایل و دیتابیس ذخیره شد (اتصال به Caddy زنده برقرار نبود — روی سرور با docker exec caddy caddy reload اعمال کنید).',
+    };
+  });
 }
 
 export async function ensureCaddyNetworkBridge(
@@ -395,7 +536,9 @@ export async function ensureCaddyNetworkBridge(
 export async function syncProjectsToCaddyfile(note = 'همگام‌سازی خودکار مسیرهای پروژه'): Promise<void> {
   const projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as ProjectRow[];
   const services = db.prepare('SELECT * FROM services ORDER BY created_at ASC').all() as ServiceRow[];
-  await ensureCaddyNetworkBridge(projects, services).catch(() => {});
+  await ensureCaddyNetworkBridge(projects, services).catch((err) => {
+    console.warn('[caddy] network bridge warning:', err instanceof Error ? err.message : err);
+  });
   const current = getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
   const next = mergeManagedRoutesIntoCaddyfile(current, projects, services);
   if (next !== current) {
