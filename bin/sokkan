@@ -5,7 +5,7 @@
 # =====================================================================
 set -euo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 ORIG_PWD="$PWD"
 
 resolve_install_dir() {
@@ -180,7 +180,7 @@ run_migrate_env() {
   ensure_env_key() {
     local k="$1"
     local v="$2"
-    if ! grep -qE "^${k}=" .env; then
+    if ! grep -qE "^[[:space:]]*(export[[:space:]]+)?${k}=" .env; then
       printf '%s=%s\n' "$k" "$v" >> .env
       echo "[+] Added missing .env key: ${k}"
       added=$((added + 1))
@@ -279,8 +279,8 @@ Commands:
   reload-caddy                   Validate and live-reload Caddyfile inside Caddy container
   prune                          Safely prune dangling Docker images and build cache
   hash-password                  Generate bcrypt password hash for Caddy basic_auth (interactive/stdin only)
-  rollback                       Roll back to the commit from before the last update
-  backup [file.tar.gz]           Backup .env, caddy/Caddyfile, and data/panel.db
+  rollback [--force]             Roll back code to the commit before the last update (keeps .env, DB and volumes)
+  backup [file.tar.gz|dir]       Backup .env, caddy/, and a consistent snapshot of data/panel.db
   doctor                         Check Docker, web network, Caddy, Swap, and disk health
   version                        Print Sokkan CLI version
   help                           Show this help message
@@ -447,9 +447,20 @@ case "$CMD" in
     ;;
 
   rollback)
+    FORCE_ROLLBACK="no"
+    for arg in "$@"; do
+      case "$arg" in
+        --force) FORCE_ROLLBACK="yes" ;;
+        *) echo "Unknown option for rollback: ${arg}" >&2; exit 1 ;;
+      esac
+    done
     STATE_FILE="${INSTALL_DIR}/data/.last-update-prev-head"
     if [ ! -f "$STATE_FILE" ]; then
       echo "Error: No previous update commit recorded (${STATE_FILE} not found)." >&2
+      exit 1
+    fi
+    if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ] && [ "$FORCE_ROLLBACK" != "yes" ]; then
+      echo "Error: Working tree has uncommitted tracked changes. Commit/stash them or run: sokkan rollback --force" >&2
       exit 1
     fi
     ROLLBACK_HEAD="$(tr -d '[:space:]' < "$STATE_FILE")"
@@ -461,12 +472,12 @@ case "$CMD" in
       echo "Error: Commit ${ROLLBACK_HEAD} is not available in this repository." >&2
       exit 1
     fi
-    echo "[!] Rollback resets tracked files in ${INSTALL_DIR} to commit ${ROLLBACK_HEAD:0:7}."
+    echo "[!] Rollback resets tracked code files to commit ${ROLLBACK_HEAD:0:7}; .env, panel.db and Docker volumes are kept."
     git reset --hard "$ROLLBACK_HEAD"
     run_migrate_env
     run_migrate_permissions
     export SOKKAN_COMMIT_SHA="$ROLLBACK_HEAD"
-    run_docker compose up -d --build sokkan-panel
+    run_docker compose up -d --build --remove-orphans
     echo "[+] Waiting for Sokkan health check after rollback..."
     HEALTH_OK="no"
     HEALTH_BODY=""
@@ -527,13 +538,21 @@ case "$CMD" in
     ;;
 
   backup)
-    if [ -n "${1:-}" ]; then
-      case "$1" in
-        /*) OUT="$1" ;;
-        *) OUT="${ORIG_PWD}/${1}" ;;
-      esac
+    DEFAULT_BACKUP_NAME="sokkan-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    TARGET="${1:-}"
+    if [ -z "$TARGET" ]; then
+      OUT="${INSTALL_DIR}/${DEFAULT_BACKUP_NAME}"
     else
-      OUT="${INSTALL_DIR}/sokkan-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+      case "$TARGET" in
+        /*) TARGET_ABS="$TARGET" ;;
+        *) TARGET_ABS="${ORIG_PWD}/${TARGET}" ;;
+      esac
+      if [ -d "$TARGET_ABS" ] || [[ "$TARGET" == */ ]]; then
+        mkdir -p "$TARGET_ABS"
+        OUT="${TARGET_ABS%/}/${DEFAULT_BACKUP_NAME}"
+      else
+        OUT="$TARGET_ABS"
+      fi
     fi
     echo "[+] Creating SQLite-consistent configuration backup: ${OUT}"
     if run_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'sokkan-panel'; then
@@ -543,7 +562,7 @@ case "$CMD" in
       create_offline_backup "$OUT"
     fi
     echo "[+] Backup saved to ${OUT}"
-    echo "[!] This archive does NOT include application database contents or Docker volumes."
+    echo "[!] This archive includes .env, caddy/ and a consistent snapshot of panel.db; it does NOT include workspaces, app databases or Docker volumes."
     ;;
 
   doctor)

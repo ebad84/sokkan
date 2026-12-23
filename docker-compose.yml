@@ -1,6 +1,6 @@
 services:
   caddy:
-    image: caddy:2.11.9
+    image: ${CADDY_IMAGE:-caddy:2.11.9}
     container_name: caddy
     restart: unless-stopped
     mem_limit: 150m
@@ -30,7 +30,7 @@ services:
       - ./caddy:/etc/caddy
     networks: [web]
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${PORT:-3000}:${PORT:-3000}"
 
   # Uptime Kuma is optional; enable with COMPOSE_PROFILES=kuma
   kuma:

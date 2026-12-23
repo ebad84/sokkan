@@ -170,7 +170,7 @@ export const SERVICE_TEMPLATES: ServiceTemplate[] = [
     subtitle: 'مانیتورینگ آپتایم و صفحه وضعیت',
     description: 'پایش مداوم سایت‌ها، APIها و پورت‌ها با هشدار تلگرام/وب‌هوک و ساخت Status Page عمومی.',
     category: 'app',
-    image: 'louislam/uptime-kuma:2',
+    image: 'louislam/uptime-kuma:2.5.13',
     defaultSlug: 'kuma-app',
     containerPort: 3001,
     supportsDomain: true,

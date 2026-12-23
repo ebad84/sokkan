@@ -34,6 +34,7 @@ set -euo pipefail
 # ==============================================================================
 
 INSTALL_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+TARGET_USER="\${SUDO_USER:-\$USER}"
 PANEL_DOMAIN="\${PANEL_DOMAIN:-${safeDomain}}"
 CADDY_EMAIL="\${CADDY_EMAIL:-${safeEmail}}"
 DOCKER_NET="\${DOCKER_NET:-${safeNet}}"
@@ -46,7 +47,7 @@ if [ -z "\${BASIC_AUTH_PASS:-}" ] && [ -t 0 ]; then
   echo ""
 fi
 if [ -z "\${BASIC_AUTH_PASS:-}" ]; then
-  BASIC_AUTH_PASS="\$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 16)"
+  BASIC_AUTH_PASS="\$(openssl rand -hex 8)"
   GENERATED_PASS="true"
 fi
 
@@ -59,10 +60,15 @@ sudo rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/docker.so
 sudo apt-get update -y
 if ! command -v docker >/dev/null 2>&1; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2
+elif ! docker compose version >/dev/null 2>&1; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2
+fi
+if ! docker buildx version >/dev/null 2>&1; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-buildx 2>/dev/null || true
 fi
 sudo systemctl enable --now docker
-HUB_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || echo "000")
-GHCR_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || echo "000")
+HUB_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || true)
+GHCR_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || true)
 GHCR_MIRROR_VAL=""
 if [ "\$HUB_CODE" != "401" ]; then
   sudo tee /etc/docker/daemon.json >/dev/null <<'JSON'
@@ -84,6 +90,7 @@ server = "https://ghcr.io"
   capabilities = ["pull", "resolve"]
 TOML
 fi
+sudo systemctl restart docker || true
 
 ${
   opts.configureUfw
@@ -119,8 +126,14 @@ GHCR_MIRROR=\${GHCR_MIRROR_VAL}
 EOF
   chmod 600 "\${INSTALL_DIR}/.env"
 else
-  if ! grep -qE '^SESSION_SECRET=.+' "\${INSTALL_DIR}/.env" || ! grep -qE '^DATA_ENCRYPTION_KEY=.+' "\${INSTALL_DIR}/.env"; then
-    echo "Error: existing .env is missing SESSION_SECRET or DATA_ENCRYPTION_KEY; fix it or move it aside." >&2
+  SESSION_SECRET_LINE="\$(grep -E '^SESSION_SECRET=' "\${INSTALL_DIR}/.env" | tail -n 1 || true)"
+  DATA_KEY_LINE="\$(grep -E '^DATA_ENCRYPTION_KEY=' "\${INSTALL_DIR}/.env" | tail -n 1 || true)"
+  SESSION_SECRET_VAL="\${SESSION_SECRET_LINE#SESSION_SECRET=}"
+  DATA_KEY_VAL="\${DATA_KEY_LINE#DATA_ENCRYPTION_KEY=}"
+  if ! printf '%s' "\$SESSION_SECRET_LINE" | grep -qE '^SESSION_SECRET=("[^"]{16,}"|[^"[:space:]]{16,})$' \
+    || ! printf '%s' "\$DATA_KEY_LINE" | grep -qE '^DATA_ENCRYPTION_KEY=("[^"]{16,}"|[^"[:space:]]{16,})$' \
+    || [ "\$SESSION_SECRET_VAL" = "\$DATA_KEY_VAL" ]; then
+    echo "Error: existing .env has missing/short/equal SESSION_SECRET or DATA_ENCRYPTION_KEY; fix it or move it aside." >&2
     exit 1
   fi
 fi
@@ -131,6 +144,7 @@ if [ ! -f "\${INSTALL_DIR}/caddy/Caddyfile" ]; then
     printf '{\\n  email %s\\n  admin 127.0.0.1:2019\\n}\\n\\n' "\${CADDY_EMAIL}"
     printf '%s {\\n  encode zstd gzip\\n\\n' "\${PANEL_DOMAIN}"
     printf '  handle /api/webhooks/* {\\n    reverse_proxy sokkan-panel:%s\\n  }\\n\\n' "\${PANEL_PORT}"
+    printf '  handle /api/health {\\n    reverse_proxy sokkan-panel:%s\\n  }\\n\\n' "\${PANEL_PORT}"
     printf '  handle {\\n    basic_auth {\\n      %s %s\\n    }\\n' "\${BASIC_AUTH_USER}" "\${BASIC_AUTH_HASH}"
     printf '    reverse_proxy sokkan-panel:%s {\\n' "\${PANEL_PORT}"
     printf '      header_up X-Forwarded-User {http.auth.user.id}\\n'
@@ -164,6 +178,22 @@ if [ "\$HEALTH_OK" != "true" ]; then
   echo "Error: Sokkan did not become healthy at http://127.0.0.1:\${PANEL_PORT}/api/health" >&2
   sudo docker compose logs --tail 60 sokkan-panel || true
   exit 1
+fi
+
+if [ "\$TARGET_USER" != "root" ]; then
+  sudo chown "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR" 2>/dev/null || true
+  for item in "\$INSTALL_DIR"/*; do
+    [ "\$(basename "\$item")" = "data" ] && continue
+    sudo chown -R "\$TARGET_USER:\$TARGET_USER" "\$item" 2>/dev/null || true
+  done
+  [ -e "\$INSTALL_DIR/.env" ] && sudo chown "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR/.env"
+  [ -e "\$INSTALL_DIR/.git" ] && sudo chown -R "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR/.git"
+  sudo chown "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR/data" 2>/dev/null || true
+  if [ -d "\$INSTALL_DIR/data/workspaces" ]; then
+    sudo chown "\$TARGET_USER" "\$INSTALL_DIR/data/workspaces" 2>/dev/null || true
+    sudo chgrp 10001 "\$INSTALL_DIR/data/workspaces" 2>/dev/null || true
+    sudo chmod 2775 "\$INSTALL_DIR/data/workspaces" 2>/dev/null || true
+  fi
 fi
 
 echo "=================================================================="

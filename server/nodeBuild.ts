@@ -10,7 +10,7 @@ export function validateNodeBuildCommand(value: unknown): string {
 }
 
 export function renderNodeDockerfile(command: string): string {
-  return `FROM node:22-bookworm AS builder\nWORKDIR /app\nCOPY . .\nRUN ${JSON.stringify(['/bin/sh', '-c', validateNodeBuildCommand(command)])}\nFROM node:22-bookworm-slim\nWORKDIR /app\nENV NODE_ENV=production\nCOPY --from=builder /app /app\nCMD ["npm", "start"]\n`;
+  return `FROM node:22.22-bookworm AS builder\nWORKDIR /app\nCOPY . .\nRUN ${JSON.stringify(['/bin/sh', '-c', validateNodeBuildCommand(command)])}\nFROM node:22.22-bookworm-slim\nWORKDIR /app\nENV NODE_ENV=production\nCOPY --from=builder /app /app\nCMD ["npm", "start"]\n`;
 }
 
 export function createNodeBuildFiles(workspace: string, command: string): { dockerfile: string; cleanup: () => void } {

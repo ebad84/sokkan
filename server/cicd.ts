@@ -6,7 +6,7 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import YAML from 'yaml';
 import { decryptSecret, generateId, tryDecryptSecret } from './crypto.ts';
-import { getCaddyContainerName, syncProjectsToCaddyfile } from './caddy.ts';
+import { ensureCaddyNetworkBridge, getCaddyContainerName, syncProjectsToCaddyfile } from './caddy.ts';
 import {
   db,
   getDataDir,
@@ -15,6 +15,7 @@ import {
   pruneOldRecords,
   type DeploymentRow,
   type ProjectRow,
+  type ServiceRow,
 } from './db.ts';
 import { buildSafeChildEnv } from './safeEnv.ts';
 import { ensureWorkspaceGroupDir, resolveWorkspaceGroupGid, workspaceGroupArgs } from './workspaceGroup.ts';
@@ -25,6 +26,7 @@ import {
   isDockerAvailable,
   isGitAvailable,
   inspectDockerNetwork,
+  listDockerContainers,
 } from './docker.ts';
 import {
   fetchLatestGitHubCommit,
@@ -906,6 +908,7 @@ async function executePipeline(
             primaryNet,
             containerName,
             resolveWorkspaceGroupGid(),
+            privateNets.slice(1).map((n) => n.docker_name),
           );
           await ensureDockerNetwork(primaryNet);
           const caddyName = getCaddyContainerName();
@@ -1354,10 +1357,65 @@ export function syncWorkspaceEnvFile(
   return false;
 }
 
+let networkReconcileRunning = false;
+
+/**
+ * Re-attach Caddy and legacy containers to personal/private networks.
+ * Runs periodically so a recreated Caddy container (compose update/recreate) and upgraded
+ * containers from the old shared `web` network automatically get their per-owner network membership.
+ */
+async function reconcileRuntimeNetworks(): Promise<void> {
+  if (networkReconcileRunning) return;
+  networkReconcileRunning = true;
+  try {
+    const projects = db.prepare('SELECT * FROM projects').all() as ProjectRow[];
+    const services = db.prepare('SELECT * FROM services').all() as ServiceRow[];
+    await ensureCaddyNetworkBridge(projects, services).catch((err) => {
+      console.warn('[network-reconcile] caddy bridge warning:', err instanceof Error ? err.message : err);
+    });
+    if (!(await isDockerAvailable())) return;
+    const containers = await listDockerContainers();
+    const existing = new Set(containers.map((c) => c.name));
+    const attachPersonal = async (
+      meta: { id: string; slug: string; owner_user_id: string; private_network_id: string | null },
+      resourceType: 'project' | 'service',
+    ) => {
+      const containerName = `sokkan-${meta.slug}`;
+      if (!existing.has(containerName)) return;
+      const nets = getResourcePrivateNetworks(resourceType, meta.id, meta.private_network_id, meta.owner_user_id);
+      const personal = nets.find((n) => n.is_personal === 1);
+      if (!personal) return;
+      await ensureDockerNetwork(personal.docker_name, {
+        internal: personal.internal_only === 1,
+        subnet: personal.subnet || undefined,
+        ownerUserId: personal.owner_user_id,
+      });
+      const ok = await connectContainerToNetwork(containerName, personal.docker_name, [meta.slug]);
+      if (!ok) {
+        console.warn(`[network-reconcile] failed to attach ${containerName} to ${personal.docker_name}`);
+      }
+    };
+    for (const project of projects) {
+      await attachPersonal(project, 'project').catch(() => {});
+    }
+    for (const service of services) {
+      await attachPersonal(service, 'service').catch(() => {});
+    }
+  } catch (err) {
+    console.warn('[network-reconcile] error:', err instanceof Error ? err.message : err);
+  } finally {
+    networkReconcileRunning = false;
+  }
+}
+
 export function startBackgroundSchedulers(): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
   void pumpDeployQueue();
+  void reconcileRuntimeNetworks();
+  setInterval(() => {
+    void reconcileRuntimeNetworks();
+  }, 30_000);
 
   // Poll GitHub repos every 30s (checks per-project polling_interval_sec)
   setInterval(() => {

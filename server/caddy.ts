@@ -551,6 +551,19 @@ export function readStoredCaddyfile(): string {
   return getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
 }
 
+/** Persist a Caddyfile for later manual/live apply when Caddy is unreachable during restore. */
+export function storeCaddyfileFallback(content: string): void {
+  const diskPath = getCaddyfileDiskPath();
+  if (diskPath && fs.existsSync(path.dirname(diskPath))) {
+    try {
+      writeFileAtomic(diskPath, content);
+    } catch {
+      // Database copy below still preserves the content.
+    }
+  }
+  setSetting('caddyfile_content', content);
+}
+
 export async function syncProjectsToCaddyfile(note = 'همگام‌سازی خودکار مسیرهای پروژه'): Promise<void> {
   const projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as ProjectRow[];
   const services = db.prepare('SELECT * FROM services ORDER BY created_at ASC').all() as ServiceRow[];

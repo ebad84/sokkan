@@ -187,14 +187,17 @@ if ! command -v docker >/dev/null 2>&1; then
 elif ! docker compose version >/dev/null 2>&1; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2
 fi
+if ! docker buildx version >/dev/null 2>&1; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-buildx 2>/dev/null || true
+fi
 sudo systemctl enable --now docker
 if [ "$TARGET_USER" != "root" ]; then
   sudo usermod -aG docker "$TARGET_USER" || true
 fi
 
 log "8/11 Configuring Docker daemon (log limits + automatic registry mirrors)"
-HUB_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || echo "000")
-GHCR_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || echo "000")
+HUB_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || true)
+GHCR_CODE=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || true)
 echo "Docker Hub HTTP code: ${HUB_CODE} | GHCR HTTP code: ${GHCR_CODE}"
 GHCR_MIRROR_VAL=""
 EXISTING_DAEMON_JSON="{}"
@@ -250,7 +253,7 @@ sudo chmod 2775 "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
 read_env_file_value() {
   local key="$1" raw=""
   if [ -f .env ]; then
-    raw="$(grep -E "^${key}=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    raw="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" .env 2>/dev/null | tail -n 1 | sed -E "s/^[[:space:]]*(export[[:space:]]+)?${key}=//" || true)"
   fi
   raw="${raw%$'\r'}"
   if { [[ "$raw" == \"*\" ]] || [[ "$raw" == \'*\' ]]; } && [ "${#raw}" -ge 2 ]; then
@@ -264,7 +267,7 @@ upsert_env_key() {
   touch .env
   tmp="$(mktemp "${INSTALL_DIR}/.env.tmp.XXXXXX")"
   set +e
-  grep -v "^${key}=" .env > "$tmp"
+  grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" .env > "$tmp"
   rc=$?
   set -e
   if [ "$rc" -gt 1 ]; then
@@ -279,7 +282,7 @@ upsert_env_key() {
 
 ensure_env_default() {
   local key="$1" value="$2"
-  if ! grep -q "^${key}=" .env; then
+  if ! grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}=" .env; then
     upsert_env_key "$key" "$value"
     echo "[+] Added missing .env key: ${key}"
   fi
@@ -351,7 +354,7 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
     fi
   fi
   if [ -z "${BASIC_AUTH_PASS:-}" ]; then
-    BASIC_AUTH_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 16)"
+    BASIC_AUTH_PASS="$(openssl rand -hex 8)"
     GENERATED_PASS="yes"
   fi
 
@@ -400,6 +403,12 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
   echo "Created caddy/Caddyfile with Basic Auth."
 else
   echo "Existing caddy/Caddyfile preserved."
+  if [ "$INCLUDE_KUMA" = "yes" ] && ! grep -qF "${KUMA_FQDN} {" "${INSTALL_DIR}/caddy/Caddyfile" 2>/dev/null; then
+    warn "Uptime Kuma is enabled but '${KUMA_FQDN}' block is missing in existing Caddyfile. Add it manually (reverse_proxy kuma:3001) and run: sokkan reload-caddy"
+  fi
+  if [ "$INCLUDE_KUMA" != "yes" ] && [ -n "${KUMA_FQDN:-}" ] && grep -qF "${KUMA_FQDN} {" "${INSTALL_DIR}/caddy/Caddyfile" 2>/dev/null; then
+    warn "Existing Caddyfile still contains the '${KUMA_FQDN}' block while Uptime Kuma is disabled; remove it manually if you no longer need Kuma."
+  fi
 fi
 
 # Install global 'sokkan' CLI command
@@ -416,9 +425,15 @@ if [ "$TARGET_USER" != "root" ]; then
     [ "$(basename "$item")" = "data" ] && continue
     sudo chown -R "${TARGET_USER}:${TARGET_USER}" "$item" 2>/dev/null || true
   done
+  # Hidden entries are not matched by the glob above.
+  [ -e "${INSTALL_DIR}/.env" ] && sudo chown "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/.env"
+  [ -e "${INSTALL_DIR}/.git" ] && sudo chown -R "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/.git"
   sudo chown "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/data" 2>/dev/null || true
-  sudo chgrp "$WORKSPACE_GROUP_GID" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
-  sudo chmod 2775 "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+  if [ -d "${INSTALL_DIR}/data/workspaces" ]; then
+    sudo chown "${TARGET_USER}" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+    sudo chgrp "$WORKSPACE_GROUP_GID" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+    sudo chmod 2775 "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+  fi
 fi
 
 log "11/11 Validating Caddyfile and starting stack (Caddy + Sokkan)"
@@ -434,7 +449,7 @@ remove_env_key() {
   local key="$1" tmp rc=0
   tmp="$(mktemp "${INSTALL_DIR}/.env.tmp.XXXXXX")"
   set +e
-  grep -v "^${key}=" .env > "$tmp"
+  grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" .env > "$tmp"
   rc=$?
   set -e
   if [ "$rc" -gt 1 ]; then

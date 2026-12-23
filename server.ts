@@ -15,11 +15,13 @@ import {
 import { domainsOverlap } from './server/domainOverlap.ts';
 import {
   applyCaddyfile,
+  ensureCaddyNetworkBridge,
   findManualCaddyDomainConflict,
   isCaddyAvailable,
   listCaddySnapshots,
   readStoredCaddyfile,
   renderManagedRoutesBlock,
+  storeCaddyfileFallback,
   syncProjectsToCaddyfile,
   validateCaddyfile,
   validateDomainString,
@@ -90,6 +92,7 @@ import {
   inspectDockerNetwork,
   isDockerAvailable,
   isGitAvailable,
+  listComposeContainersForProject,
   listDockerContainers,
   listOrphanWorkspaceDirs,
   performContainerAction,
@@ -1131,7 +1134,7 @@ app.patch('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedReques
   res.json({ ok: true });
 });
 
-app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.delete('/api/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id || '');
   if (id === 'usr_admin' || id === req.authUser?.id) {
     res.status(400).json({ error: 'امکان حذف مدیر اصلی یا حساب کاربری فعلی وجود ندارد.' });
@@ -1153,14 +1156,26 @@ app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedReque
     return;
   }
 
+  const personalNetworks = db
+    .prepare('SELECT * FROM private_networks WHERE owner_user_id = ? AND is_personal = 1')
+    .all(id) as PrivateNetworkRow[];
+  for (const personal of personalNetworks) {
+    db.prepare('UPDATE projects SET private_network_id = NULL WHERE private_network_id = ?').run(personal.id);
+    db.prepare('UPDATE services SET private_network_id = NULL WHERE private_network_id = ?').run(personal.id);
+  }
   db.prepare('DELETE FROM network_grants WHERE user_id = ?').run(id);
   db.prepare('DELETE FROM private_networks WHERE owner_user_id = ? AND is_personal = 1').run(id);
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  if (personalNetworks.length > 0 && (await isDockerAvailable().catch(() => false))) {
+    for (const personal of personalNetworks) {
+      await removeDockerNetwork(personal.docker_name).catch(() => {});
+    }
+  }
   res.json({ ok: true });
 });
 
 // Private Networks Management (User-Scoped + Admin Overview)
-async function serializePrivateNetwork(net: PrivateNetworkRow) {
+async function serializePrivateNetwork(net: PrivateNetworkRow, viewer: AuthUser) {
   const owner = db
     .prepare('SELECT username, display_name FROM users WHERE id = ?')
     .get(net.owner_user_id) as { username: string; display_name: string } | undefined;
@@ -1215,6 +1230,14 @@ async function serializePrivateNetwork(net: PrivateNetworkRow) {
     )
     .all(net.id) as Array<{ user_id: string; username: string | null }>;
 
+  const fullView = viewer.role === 'admin' || net.owner_user_id === viewer.id;
+  const visibleProjects = fullView
+    ? attachedProjects
+    : attachedProjects.filter((p) => p.owner_user_id === viewer.id);
+  const visibleServices = fullView
+    ? attachedServices
+    : attachedServices.filter((svc) => svc.owner_user_id === viewer.id);
+
   const dockerInspect = await inspectDockerNetwork(net.docker_name);
   const ipByContainer = new Map<string, string>();
   if (dockerInspect) {
@@ -1235,10 +1258,10 @@ async function serializePrivateNetwork(net: PrivateNetworkRow) {
     subnet: dockerInspect?.subnet || net.subnet,
     internalOnly: net.internal_only === 1,
     isPersonal: net.is_personal === 1,
-    grants: grants.map((g) => ({ userId: g.user_id, username: g.username || g.user_id })),
+    grants: fullView ? grants.map((g) => ({ userId: g.user_id, username: g.username || g.user_id })) : [],
     dockerExists: Boolean(dockerInspect),
     dockerContainerCount: dockerInspect?.containers.length ?? 0,
-    projects: attachedProjects.map((p) => {
+    projects: visibleProjects.map((p) => {
       const containerName = `sokkan-${p.slug}`;
       return {
         id: p.id,
@@ -1256,7 +1279,7 @@ async function serializePrivateNetwork(net: PrivateNetworkRow) {
         isPrimaryNetwork: p.private_network_id === net.id,
       };
     }),
-    services: attachedServices.map((s) => {
+    services: visibleServices.map((s) => {
       const serialized = serializeService(s);
       return {
         id: s.id,
@@ -1308,7 +1331,7 @@ app.get('/api/networks', requireAuth, async (req: AuthenticatedRequest, res) => 
             )
             .all(user.id, user.id) as PrivateNetworkRow[]);
 
-    const serialized = await Promise.all(rows.map(serializePrivateNetwork));
+    const serialized = await Promise.all(rows.map((net) => serializePrivateNetwork(net, user)));
     res.json(serialized);
   } catch (err) {
     res.status(500).json({
@@ -1378,7 +1401,7 @@ app.post('/api/networks', requireAuth, async (req: AuthenticatedRequest, res) =>
     ).run(id, name, rawSlug, dockerName, user.id, description, subnet, internalOnly ? 1 : 0, now, now);
 
     const created = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(id) as PrivateNetworkRow;
-    res.status(201).json(await serializePrivateNetwork(created));
+    res.status(201).json(await serializePrivateNetwork(created, user));
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'خطا در ایجاد شبکه خصوصی',
@@ -1417,7 +1440,7 @@ app.patch('/api/networks/:id', requireAuth, async (req: AuthenticatedRequest, re
   );
 
   const updated = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(id) as PrivateNetworkRow;
-  res.json(await serializePrivateNetwork(updated));
+  res.json(await serializePrivateNetwork(updated, req.authUser!));
 });
 
 app.delete('/api/networks/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1503,20 +1526,75 @@ app.post('/api/networks/:id/grants', requireAuth, (req: AuthenticatedRequest, re
   res.status(201).json({ ok: true, userId: target.id, username: target.username });
 });
 
-app.delete('/api/networks/:id/grants/:userId', requireAuth, (req: AuthenticatedRequest, res) => {
-  const id = String(req.params.id || '');
-  const targetUserId = String(req.params.userId || '');
-  const net = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(id) as PrivateNetworkRow | undefined;
-  if (!net) {
-    res.status(404).json({ error: 'شبکه خصوصی پیدا نشد.' });
-    return;
+app.delete('/api/networks/:id/grants/:userId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = String(req.params.id || '');
+    const targetUserId = String(req.params.userId || '');
+    const net = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(id) as PrivateNetworkRow | undefined;
+    if (!net) {
+      res.status(404).json({ error: 'شبکه خصوصی پیدا نشد.' });
+      return;
+    }
+    if (!canAccessResource(req.authUser!, net.owner_user_id)) {
+      res.status(403).json({ error: 'شما مجوز مدیریت دسترسی‌های این شبکه را ندارید.' });
+      return;
+    }
+
+    // Revoke existing access: remove attachments and primary-network assignments of the revoked user's resources.
+    const affectedProjects = db
+      .prepare(
+        `SELECT DISTINCT p.id, p.slug FROM projects p
+         LEFT JOIN network_attachments na
+           ON na.resource_type = 'project' AND na.resource_id = p.id AND na.network_id = ?
+         WHERE p.owner_user_id = ? AND (p.private_network_id = ? OR na.id IS NOT NULL)`,
+      )
+      .all(net.id, targetUserId, net.id) as Array<{ id: string; slug: string }>;
+    const affectedServices = db
+      .prepare(
+        `SELECT DISTINCT s.id, s.slug FROM services s
+         LEFT JOIN network_attachments na
+           ON na.resource_type = 'service' AND na.resource_id = s.id AND na.network_id = ?
+         WHERE s.owner_user_id = ? AND (s.private_network_id = ? OR na.id IS NOT NULL)`,
+      )
+      .all(net.id, targetUserId, net.id) as Array<{ id: string; slug: string }>;
+
+    for (const [resourceType, resources] of [
+      ['project', affectedProjects],
+      ['service', affectedServices],
+    ] as const) {
+      for (const item of resources) {
+        db.prepare(
+          'DELETE FROM network_attachments WHERE network_id = ? AND resource_type = ? AND resource_id = ?',
+        ).run(net.id, resourceType, item.id);
+        const table = resourceType === 'project' ? 'projects' : 'services';
+        const row = db.prepare(`SELECT private_network_id FROM ${table} WHERE id = ?`).get(item.id) as
+          | { private_network_id: string | null }
+          | undefined;
+        if (row?.private_network_id === net.id) {
+          const fallback = db
+            .prepare(
+              'SELECT network_id FROM network_attachments WHERE resource_type = ? AND resource_id = ? LIMIT 1',
+            )
+            .get(resourceType, item.id) as { network_id: string } | undefined;
+          db.prepare(`UPDATE ${table} SET private_network_id = ?, updated_at = ? WHERE id = ?`).run(
+            fallback?.network_id ?? null,
+            new Date().toISOString(),
+            item.id,
+          );
+        }
+        if (await isDockerAvailable()) {
+          await disconnectContainerFromNetwork(`sokkan-${item.slug}`, net.docker_name).catch(() => {});
+        }
+      }
+    }
+
+    db.prepare('DELETE FROM network_grants WHERE network_id = ? AND user_id = ?').run(net.id, targetUserId);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'حذف دسترسی کاربر ناموفق بود',
+    });
   }
-  if (!canAccessResource(req.authUser!, net.owner_user_id)) {
-    res.status(403).json({ error: 'شما مجوز مدیریت دسترسی‌های این شبکه را ندارید.' });
-    return;
-  }
-  db.prepare('DELETE FROM network_grants WHERE network_id = ? AND user_id = ?').run(net.id, targetUserId);
-  res.json({ ok: true });
 });
 
 app.post('/api/networks/:id/attach', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1580,10 +1658,11 @@ app.post('/api/networks/:id/attach', requireAuth, async (req: AuthenticatedReque
         subnet: net.subnet || undefined,
         ownerUserId: net.owner_user_id,
       });
-      const containerName = `sokkan-${row.slug}`;
-      const containers = await listDockerContainers();
-      if (containers.some((c) => c.name === containerName || c.id === containerName)) {
-        const attached = await connectContainerToNetwork(containerName, net.docker_name, [row.slug]);
+      const directName = `sokkan-${row.slug}`;
+      const containerNames = await resolveProjectContainerNames(row.slug);
+      for (const containerName of containerNames) {
+        const aliases = containerName === directName ? [row.slug] : [];
+        const attached = await connectContainerToNetwork(containerName, net.docker_name, aliases);
         if (!attached) {
           res.status(502).json({ error: 'اتصال کانتینر به شبکه خصوصی ناموفق بود.' });
           return;
@@ -1592,7 +1671,7 @@ app.post('/api/networks/:id/attach', requireAuth, async (req: AuthenticatedReque
     }
 
     const refreshed = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(net.id) as PrivateNetworkRow;
-    res.json(await serializePrivateNetwork(refreshed));
+    res.json(await serializePrivateNetwork(refreshed, req.authUser!));
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'خطا در اتصال منبع به شبکه خصوصی',
@@ -1622,7 +1701,11 @@ app.post('/api/networks/:id/detach', requireAuth, async (req: AuthenticatedReque
         ? (db.prepare('SELECT * FROM projects WHERE id = ?').get(resourceId) as ProjectRow | undefined)
         : (db.prepare('SELECT * FROM services WHERE id = ?').get(resourceId) as ServiceRow | undefined);
 
-    if (!row || !canAccessResource(req.authUser!, row.owner_user_id)) {
+    if (
+      !row ||
+      (!canAccessResource(req.authUser!, row.owner_user_id) &&
+        !canAccessResource(req.authUser!, net.owner_user_id))
+    ) {
       res.status(404).json({ error: 'منبع موردنظر پیدا نشد.' });
       return;
     }
@@ -1648,11 +1731,14 @@ app.post('/api/networks/:id/detach', requireAuth, async (req: AuthenticatedReque
 
     const dockerUp = await isDockerAvailable();
     if (dockerUp) {
-      await disconnectContainerFromNetwork(`sokkan-${row.slug}`, net.docker_name);
+      const containerNames = await resolveProjectContainerNames(row.slug);
+      for (const containerName of containerNames) {
+        await disconnectContainerFromNetwork(containerName, net.docker_name).catch(() => {});
+      }
     }
 
     const refreshed = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(net.id) as PrivateNetworkRow;
-    res.json(await serializePrivateNetwork(refreshed));
+    res.json(await serializePrivateNetwork(refreshed, req.authUser!));
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'خطا در قطع اتصال از شبکه خصوصی',
@@ -1771,12 +1857,11 @@ app.post('/api/networks/:id/inject-env', requireAuth, async (req: AuthenticatedR
         subnet: net.subnet || undefined,
         ownerUserId: net.owner_user_id,
       });
-      const targetContainerName = `sokkan-${targetProject.slug}`;
-      const targetContainers = await listDockerContainers();
-      if (targetContainers.some((c) => c.name === targetContainerName || c.id === targetContainerName)) {
-        const attached = await connectContainerToNetwork(targetContainerName, net.docker_name, [
-          targetProject.slug,
-        ]);
+      const directTargetName = `sokkan-${targetProject.slug}`;
+      const targetContainerNames = await resolveProjectContainerNames(targetProject.slug);
+      for (const containerName of targetContainerNames) {
+        const aliases = containerName === directTargetName ? [targetProject.slug] : [];
+        const attached = await connectContainerToNetwork(containerName, net.docker_name, aliases);
         if (!attached) {
           res.status(502).json({ error: 'اتصال کانتینر پروژه به شبکه خصوصی ناموفق بود.' });
           return;
@@ -2585,7 +2670,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
     }
     const dockerRunArgs = body.dockerRunArgs !== undefined
       ? validateDockerRunArgs(body.dockerRunArgs)
-      : validateDockerRunArgs(JSON.parse(existing.docker_run_args_json));
+      : validateContainerCommand(JSON.parse(existing.docker_run_args_json));
     const containerCommand = body.containerCommand !== undefined
       ? validateContainerCommand(body.containerCommand)
       : validateContainerCommand(JSON.parse(existing.container_command_json));
@@ -3058,6 +3143,19 @@ app.get('/api/containers', requireAuth, async (req: AuthenticatedRequest, res) =
   }
 });
 
+async function resolveProjectContainerNames(slug: string): Promise<string[]> {
+  const directName = `sokkan-${slug}`;
+  const names = new Set<string>();
+  const containers = await listDockerContainers();
+  if (containers.some((c) => c.name === directName || c.id === directName)) {
+    names.add(directName);
+  }
+  for (const name of await listComposeContainersForProject(directName)) {
+    names.add(name);
+  }
+  return Array.from(names);
+}
+
 async function assertContainerAccess(user: AuthUser, containerId: string): Promise<boolean> {
   if (user.role === 'admin') return true;
   const all = await listDockerContainers();
@@ -3310,7 +3408,7 @@ app.post('/api/services', requireAuth, async (req: AuthenticatedRequest, res) =>
     }
 
     const serviceQuota = resolveServiceQuota();
-    if (serviceQuota > 0) {
+    if (user.role !== 'admin' && serviceQuota > 0) {
       const ownedServices = (
         db.prepare('SELECT COUNT(*) as c FROM services WHERE owner_user_id = ?').get(user.id) as { c: number }
       ).c;
@@ -3519,6 +3617,9 @@ app.patch('/api/services/:id/env', requireAuth, async (req: AuthenticatedRequest
         id,
       );
       updatedRow = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow;
+      if (deployResult.status === 'running' && updatedRow.caddy_enabled === 1 && updatedRow.domain) {
+        await syncProjectsToCaddyfile(`به‌روزرسانی متغیرهای سرویس ${updatedRow.slug}`).catch(() => {});
+      }
     }
 
     res.setHeader('Cache-Control', 'no-store');
@@ -3765,19 +3866,32 @@ function buildFullBackupPayload(): Record<string, unknown> {
     .prepare('SELECT * FROM private_networks WHERE is_personal = 0 ORDER BY created_at ASC')
     .all() as PrivateNetworkRow[];
   const exportedNetworkIds = new Set(privateNetworks.map((n) => n.id));
+  const personalNetworkOwners = db
+    .prepare('SELECT id, owner_user_id FROM private_networks WHERE is_personal = 1 ORDER BY created_at ASC')
+    .all() as Array<{ id: string; owner_user_id: string }>;
   const networkAttachments = (
     db.prepare('SELECT * FROM network_attachments ORDER BY created_at ASC').all() as NetworkAttachmentRow[]
-  ).filter((att) => exportedNetworkIds.has(att.network_id));
-  const networkGrants = (
-    db.prepare('SELECT network_id, user_id, created_at FROM network_grants ORDER BY created_at ASC').all() as Array<{
+  ).filter(
+    (att) =>
+      exportedNetworkIds.has(att.network_id) ||
+      personalNetworkOwners.some((pn) => pn.id === att.network_id),
+  );
+  const networkGrants = db
+    .prepare(
+      `SELECT g.network_id, g.user_id, g.created_at, pn.owner_user_id AS network_owner, pn.is_personal
+       FROM network_grants g INNER JOIN private_networks pn ON pn.id = g.network_id
+       ORDER BY g.created_at ASC`,
+    )
+    .all() as Array<{
       network_id: string;
       user_id: string;
       created_at: string;
-    }>
-  ).filter((g) => exportedNetworkIds.has(g.network_id));
+      network_owner: string;
+      is_personal: number;
+    }>;
   const projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as ProjectRow[];
   const services = db.prepare('SELECT * FROM services ORDER BY created_at ASC').all() as ServiceRow[];
-  const caddyfile = getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
+  const caddyfile = readStoredCaddyfile();
   const caddySnapshots = db
     .prepare('SELECT * FROM caddy_snapshots ORDER BY created_at DESC LIMIT 20')
     .all() as CaddySnapshotRow[];
@@ -3820,10 +3934,15 @@ function buildFullBackupPayload(): Record<string, unknown> {
       alias: a.alias,
       createdAt: a.created_at,
     })),
+    personalNetworkOwners: personalNetworkOwners.map((n) => ({
+      id: n.id,
+      ownerUserId: n.owner_user_id,
+    })),
     networkGrants: networkGrants.map((g) => ({
       networkId: g.network_id,
       userId: g.user_id,
       createdAt: g.created_at,
+      ...(g.is_personal === 1 ? { personalOwnerUserId: g.network_owner } : {}),
     })),
     services: services.map((s) => ({
       id: s.id,
@@ -4093,6 +4212,21 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         return c && validUserIds.has(c) ? c : 'usr_admin';
       };
 
+      const personalNetworkIdMap = new Map<string, string>();
+      const rawPersonalOwners = Array.isArray(data.personalNetworkOwners)
+        ? (data.personalNetworkOwners as Array<Record<string, unknown>>)
+        : [];
+      for (const item of rawPersonalOwners) {
+        const oldId = typeof item.id === 'string' ? item.id.trim() : '';
+        const ownerId = typeof item.ownerUserId === 'string' ? item.ownerUserId.trim() : '';
+        if (!oldId || !ownerId || !validUserIds.has(ownerId)) continue;
+        try {
+          personalNetworkIdMap.set(oldId, ensurePersonalNetwork(ownerId).id);
+        } catch {
+          // Skip unmappable personal networks.
+        }
+      }
+
       // 2. Restore Private Networks
       const rawNetworks = Array.isArray(data.privateNetworks)
         ? (data.privateNetworks as Array<Record<string, unknown>>)
@@ -4146,7 +4280,9 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
       );
       const resolveNetId = (candidate: unknown): string | null => {
         const c = typeof candidate === 'string' ? candidate.trim() : '';
-        return c && validNetworkIds.has(c) ? c : null;
+        if (!c) return null;
+        const mapped = personalNetworkIdMap.get(c) ?? c;
+        return validNetworkIds.has(mapped) ? mapped : null;
       };
 
       // 3. Restore Ready Services (with full decrypted envVars re-encrypted under target server key)
@@ -4322,8 +4458,12 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         }
 
         if (rawProj.dockerRunArgs !== undefined) {
-          db.prepare('UPDATE projects SET docker_run_args_json = ? WHERE id = ?')
-            .run(JSON.stringify(validateDockerRunArgs(rawProj.dockerRunArgs)), id);
+          try {
+            db.prepare('UPDATE projects SET docker_run_args_json = ? WHERE id = ?')
+              .run(JSON.stringify(validateDockerRunArgs(rawProj.dockerRunArgs)), id);
+          } catch {
+            warnings.push(`گزینه‌های docker run پروژه «${name}» نامعتبر بود و نادیده گرفته شد.`);
+          }
         }
 
         counts.projects += 1;
@@ -4340,7 +4480,8 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         ? (data.networkAttachments as Array<Record<string, unknown>>)
         : [];
       for (const rawAtt of rawAttachments) {
-        const netId = typeof rawAtt.networkId === 'string' ? rawAtt.networkId.trim() : '';
+        const rawNetId = typeof rawAtt.networkId === 'string' ? rawAtt.networkId.trim() : '';
+        const netId = personalNetworkIdMap.get(rawNetId) ?? rawNetId;
         const rType = rawAtt.resourceType === 'service' ? 'service' : rawAtt.resourceType === 'project' ? 'project' : null;
         const rId = typeof rawAtt.resourceId === 'string' ? rawAtt.resourceId.trim() : '';
         if (!netId || !rType || !rId || !validNetworkIds.has(netId)) continue;
@@ -4372,9 +4513,25 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         ? (data.networkGrants as Array<Record<string, unknown>>)
         : [];
       for (const rawGrant of rawGrants) {
-        const netId = typeof rawGrant.networkId === 'string' ? rawGrant.networkId.trim() : '';
+        let netId = typeof rawGrant.networkId === 'string' ? rawGrant.networkId.trim() : '';
         const userId = typeof rawGrant.userId === 'string' ? rawGrant.userId.trim() : '';
-        if (!netId || !userId || !validNetworkIds.has(netId) || !validUserIds.has(userId)) continue;
+        const personalOwner =
+          typeof rawGrant.personalOwnerUserId === 'string' ? rawGrant.personalOwnerUserId.trim() : '';
+        if (netId && personalNetworkIdMap.has(netId)) {
+          netId = personalNetworkIdMap.get(netId) as string;
+        }
+        if ((!netId || !validNetworkIds.has(netId)) && personalOwner && validUserIds.has(personalOwner)) {
+          try {
+            netId = ensurePersonalNetwork(personalOwner).id;
+          } catch {
+            continue;
+          }
+        }
+        if (!netId || !userId || !validUserIds.has(userId)) continue;
+        if (!validNetworkIds.has(netId)) {
+          const exists = db.prepare('SELECT 1 FROM private_networks WHERE id = ?').get(netId);
+          if (!exists) continue;
+        }
         db.prepare(
           `INSERT INTO network_grants (network_id, user_id, created_at) VALUES (?, ?, ?)
            ON CONFLICT(network_id, user_id) DO NOTHING`,
@@ -4445,6 +4602,16 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         }
       }
 
+      try {
+        const restoredProjects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as ProjectRow[];
+        const restoredServices = db.prepare('SELECT * FROM services ORDER BY created_at ASC').all() as ServiceRow[];
+        await ensureCaddyNetworkBridge(restoredProjects, restoredServices);
+      } catch (bridgeErr) {
+        warnings.push(
+          `اتصال Caddy به شبکه‌های بازیابی‌شده ناموفق بود: ${bridgeErr instanceof Error ? bridgeErr.message : 'خطای نامشخص'}`,
+        );
+      }
+
       if (redeployServices) {
         const allServices = db.prepare('SELECT * FROM services ORDER BY created_at ASC').all() as ServiceRow[];
         for (const svc of allServices) {
@@ -4471,8 +4638,9 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         counts.caddyfileRestored = true;
       } catch (caddyErr) {
         counts.caddyfileRestored = false;
+        storeCaddyfileFallback(data.caddyfile);
         warnings.push(
-          `Caddyfile بازیابی نشد چون اعتبارسنجی یا اعمال زنده آن ناموفق بود: ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
+          `Caddyfile پشتیبان در دیسک/دیتابیس ذخیره شد ولی اعمال زنده انجام نشد (بعداً به‌صورت دستی اعمال کنید): ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
         );
       }
     } else if (counts.projects > 0 || counts.services > 0) {

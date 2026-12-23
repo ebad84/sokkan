@@ -1,8 +1,8 @@
 node_modules
 dist
+dist-server
 data
 caddy
-beszel_data
 kuma_data
 .git
 .env

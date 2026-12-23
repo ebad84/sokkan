@@ -70,7 +70,7 @@ function readPackageVersion(): string {
   } catch {
     // Fallback below
   }
-  return '1.3.0';
+  return '1.3.1';
 }
 
 function readLocalCommitSha(): string | null {

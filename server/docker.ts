@@ -228,6 +228,21 @@ export async function listDockerContainers(): Promise<DockerContainerSummary[]> 
   });
 }
 
+/** Lists container names belonging to a Docker Compose project (label-filtered, safe for slug prefixes). */
+export async function listComposeContainersForProject(projectName: string): Promise<string[]> {
+  if (!/^[a-zA-Z0-9_.-]+$/.test(projectName)) return [];
+  try {
+    const filters = encodeURIComponent(JSON.stringify({ label: [`com.docker.compose.project=${projectName}`] }));
+    const res = await dockerRequest<Array<{ Names?: string[] }>>('GET', `/containers/json?all=1&filters=${filters}`);
+    if (res.status !== 200 || !Array.isArray(res.data)) return [];
+    return res.data
+      .map((c) => String(c.Names?.[0] ?? '').replace(/^\//, ''))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 export async function performContainerAction(
   containerId: string,
   action: 'start' | 'stop' | 'restart' | 'remove',

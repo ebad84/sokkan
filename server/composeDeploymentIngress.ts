@@ -8,7 +8,7 @@ import { buildSafeChildEnv } from './safeEnv.ts';
 
 const execFileAsync = promisify(execFile);
 export type Capture = (args: string[]) => Promise<string>;
-export interface ComposeIngress { service: string; alias: string; network: string; override: string; cleanup(): void }
+export interface ComposeIngress { service: string; alias: string; network: string; extraNetworks: string[]; override: string; cleanup(): void }
 
 export function dockerCapture(cwd: string, extraEnv?: Record<string, string>, timeoutMs = 60000): Capture {
   return async args => {
@@ -22,17 +22,17 @@ export function dockerCapture(cwd: string, extraEnv?: Record<string, string>, ti
   };
 }
 
-export async function prepareComposeIngress(capture: Capture, composeArgs: string[], requestedService: string, network: string, alias: string, groupAdd?: number): Promise<ComposeIngress> {
+export async function prepareComposeIngress(capture: Capture, composeArgs: string[], requestedService: string, network: string, alias: string, groupAdd?: number, extraNetworks: string[] = []): Promise<ComposeIngress> {
   const raw = await capture([...composeArgs, 'config', '--format', 'json']);
   let model: ComposeModel;
   try { model = JSON.parse(raw) as ComposeModel; } catch { throw new Error('خروجی پیکربندی Compose معتبر نیست.'); }
   const service = selectComposeWebService(model, requestedService);
-  const overrideText = createComposeIngressOverride(model, service, network, alias, groupAdd);
+  const overrideText = createComposeIngressOverride(model, service, network, alias, groupAdd, extraNetworks);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sokkan-compose-ingress-'));
   try {
     const override = path.join(dir, 'override.yml');
     fs.writeFileSync(override, overrideText, { mode: 0o600 });
-    return { service, alias, network, override, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+    return { service, alias, network, extraNetworks, override, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
   } catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
 }
 
@@ -45,5 +45,8 @@ export async function verifyComposeIngress(capture: Capture, composeArgs: string
     try { networks = JSON.parse(raw); } catch { throw new Error('وضعیت شبکه کانتینر Compose خوانده نشد.'); }
     const aliases = networks[ingress.network]?.Aliases;
     if (!Array.isArray(aliases) || !aliases.includes(ingress.alias)) throw new Error('اتصال شبکه یا نام مستعار سرویس وب Compose تأیید نشد.');
+    for (const extraNet of ingress.extraNetworks ?? []) {
+      if (!networks[extraNet]) throw new Error(`اتصال سرویس وب Compose به شبکه ${extraNet} تأیید نشد.`);
+    }
   }
 }
