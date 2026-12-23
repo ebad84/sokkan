@@ -6,7 +6,7 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import YAML from 'yaml';
 import { decryptSecret, generateId, tryDecryptSecret } from './crypto.ts';
-import { ensureCaddyNetworkBridge, getCaddyContainerName, syncProjectsToCaddyfile } from './caddy.ts';
+import { ensureCaddyNetworkBridge, getCaddyContainerName, readStoredCaddyfile, syncProjectsToCaddyfile } from './caddy.ts';
 import {
   db,
   getDataDir,
@@ -1357,6 +1357,27 @@ export function syncWorkspaceEnvFile(
   return false;
 }
 
+/** Extract reverse_proxy upstream hostnames from manual Caddyfile routes. */
+function extractReverseProxyHosts(caddyfile: string): string[] {
+  const hosts = new Set<string>();
+  for (const rawLine of caddyfile.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '');
+    const idx = line.indexOf('reverse_proxy');
+    if (idx === -1) continue;
+    const tokens = line.slice(idx + 'reverse_proxy'.length).trim().split(/\s+/);
+    for (const token of tokens) {
+      if (!token || token.startsWith('{')) break;
+      if (token.startsWith('/') || token.startsWith('@')) continue;
+      const clean = token.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      const host = clean.split(':')[0];
+      if (host && /^[A-Za-z0-9_.-]+$/.test(host) && host !== 'sokkan-panel') {
+        hosts.add(host);
+      }
+    }
+  }
+  return Array.from(hosts);
+}
+
 let networkReconcileRunning = false;
 
 /**
@@ -1376,6 +1397,28 @@ async function reconcileRuntimeNetworks(): Promise<void> {
     if (!(await isDockerAvailable())) return;
     const containers = await listDockerContainers();
     const existing = new Set(containers.map((c) => c.name));
+    const byName = new Map(containers.map((c) => [c.name, c]));
+
+    // Preserve manual Caddyfile reverse_proxy routes to external containers (e.g. cesa-web)
+    // by ensuring Caddy is attached to the same Docker networks as those upstream containers.
+    const caddyName = getCaddyContainerName();
+    const caddyInfo = byName.get(caddyName);
+    if (caddyInfo) {
+      const caddyNetworks = new Set(caddyInfo.networks);
+      for (const host of extractReverseProxyHosts(readStoredCaddyfile())) {
+        const target = byName.get(host);
+        if (!target) continue;
+        for (const netName of target.networks) {
+          if (caddyNetworks.has(netName) || ['host', 'none', 'bridge'].includes(netName)) continue;
+          const attached = await connectContainerToNetwork(caddyName, netName).catch(() => false);
+          if (attached) {
+            caddyNetworks.add(netName);
+          } else {
+            console.warn(`[network-reconcile] failed to attach ${caddyName} to upstream network ${netName}`);
+          }
+        }
+      }
+    }
     const attachPersonal = async (
       meta: { id: string; slug: string; owner_user_id: string; private_network_id: string | null },
       resourceType: 'project' | 'service',
