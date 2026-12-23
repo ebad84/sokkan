@@ -34,7 +34,7 @@ import {
 } from './github.ts';
 import { resolveGitHubTokenForRepo } from './githubApp.ts';
 import { createNodeBuildFiles } from './nodeBuild.ts';
-import { validateContainerCommand } from './containerCommand.ts';
+import { validateContainerCommand, validateDockerRunArgs } from './containerCommand.ts';
 import { projectResourceArgs } from './resourceLimits.ts';
 import { deploymentTimeoutSignal, getDeploymentTimeoutMinutes } from './deploymentTimeout.ts';
 import { assertRealPathInside, prepareFreshCloneWorkspace } from './workspaceSafety.ts';
@@ -236,8 +236,8 @@ function createMirroredComposeFile(
   const fullPath = assertRealPathInside(workspaceDir, composeRelPath, { mustExist: true });
   const raw = fs.readFileSync(fullPath, 'utf8');
   const { yaml: rewritten, changed } = rewriteComposeGhcrImagesYaml(raw, mirrorHost);
-  const mirrorRel = '.sokkan-ghcr-mirror.compose.yml';
-  fs.writeFileSync(path.join(workspaceDir, mirrorRel), rewritten, { mode: 0o600 });
+  const mirrorRel = `.sokkan-ghcr-mirror-${generateId('m')}.compose.yml`;
+  fs.writeFileSync(path.join(workspaceDir, mirrorRel), rewritten, { mode: 0o600, flag: 'wx' });
   return { filePath: mirrorRel, changed };
 }
 
@@ -535,23 +535,9 @@ export async function triggerDeployment(
     throw new Error('پروژه پیدا نشد.');
   }
 
-  const existingBuilding = db.prepare("SELECT id, current_step FROM deployments WHERE project_id = ? AND status = 'building'").all(project.id) as Array<{ id: string; current_step: string }>;
-  const hasQueuedAlready = existingBuilding.some((d) => d.current_step === 'queued');
-  if (triggerType === 'webhook' && hasQueuedAlready) {
-    // Deduplicate follow-up webhook queue entries for the same project
-    const existing = db.prepare("SELECT * FROM deployments WHERE project_id = ? AND status = 'building' AND current_step = 'queued' ORDER BY started_at DESC LIMIT 1").get(project.id) as DeploymentRow | undefined;
-    if (existing) return existing;
-  }
-  if (triggerType !== 'webhook' && (activeBuilds.has(project.id) || existingBuilding.length > 0)) {
-    throw new Error('یک فرآیند بیلد و دیپلوی برای این پروژه هم‌اکنون در حال اجرا است.');
-  }
-  if (triggerType === 'webhook' && existingBuilding.length > 0 && !activeBuilds.has(project.id) && hasQueuedAlready) {
-    throw new Error('یک فرآیند بیلد و دیپلوی برای این پروژه هم‌اکنون در صف است.');
-  }
-
   let parsedRunArgs: string[] = [];
   try {
-    parsedRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
+    parsedRunArgs = validateDockerRunArgs(JSON.parse(project.docker_run_args_json));
   } catch {
     throw new Error('تنظیمات docker_run_args_json پروژه نامعتبر است.');
   }
@@ -559,10 +545,7 @@ export async function triggerDeployment(
   if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || parsedRunArgs.length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
     throw new Error('استقرار Compose یا گزینه‌های سفارشی Docker نیازمند مدیر فعال است.');
   }
-  // Acquire before any await: simultaneous webhooks must not race.
-  const lockedNow = !activeBuilds.has(project.id);
-  if (lockedNow) activeBuilds.add(project.id);
-  try {
+
   const dockerUp = await isDockerAvailable();
   const gitUp = await isGitAvailable();
   if (!dockerUp || !gitUp) throw new Error('دیپلوی واقعی نیازمند دسترسی به Docker و Git است.');
@@ -571,36 +554,50 @@ export async function triggerDeployment(
   const deploymentId = generateId('dep');
   const now = new Date().toISOString();
 
-  db.transaction(() => {
-  db.prepare(
-    `INSERT INTO deployments (id, project_id, trigger_type, status, commit_sha, commit_message, logs, started_at, execution_mode, current_step, current_step_label, progress_percent, last_log_line, requested_by_admin_id)
-     VALUES (?, ?, ?, 'building', ?, ?, '', ?, ?, 'queued', 'در صف استقرار', 0, '', ?)`,
-  ).run(
-    deploymentId,
-    project.id,
-    triggerType,
-    project.last_commit_sha || '',
-    project.last_commit_msg || '',
-    now,
-    executionMode,
-    requestedByAdminId,
-  );
+  // Atomic check-and-insert: no awaits are allowed inside this transaction so concurrent
+  // webhook/polling requests cannot bypass deduplication and flood the global queue.
+  const queuedResult = db.transaction((): { kind: 'existing'; row: DeploymentRow } | { kind: 'created' } => {
+    const existingBuilding = db
+      .prepare("SELECT id, current_step FROM deployments WHERE project_id = ? AND status = 'building'")
+      .all(project.id) as Array<{ id: string; current_step: string }>;
+    const queuedAlready = existingBuilding.some((d) => d.current_step === 'queued');
+    if (triggerType === 'webhook' && queuedAlready) {
+      const existing = db
+        .prepare("SELECT * FROM deployments WHERE project_id = ? AND status = 'building' AND current_step = 'queued' ORDER BY started_at DESC LIMIT 1")
+        .get(project.id) as DeploymentRow | undefined;
+      if (existing) return { kind: 'existing', row: existing };
+    }
+    if (triggerType !== 'webhook' && (activeBuilds.has(project.id) || existingBuilding.length > 0)) {
+      throw new Error('یک فرآیند بیلد و دیپلوی برای این پروژه هم‌اکنون در حال اجرا است.');
+    }
+    db.prepare(
+      `INSERT INTO deployments (id, project_id, trigger_type, status, commit_sha, commit_message, logs, started_at, execution_mode, current_step, current_step_label, progress_percent, last_log_line, requested_by_admin_id)
+       VALUES (?, ?, ?, 'building', ?, ?, '', ?, ?, 'queued', 'در صف استقرار', 0, '', ?)`,
+    ).run(
+      deploymentId,
+      project.id,
+      triggerType,
+      project.last_commit_sha || '',
+      project.last_commit_msg || '',
+      now,
+      executionMode,
+      requestedByAdminId,
+    );
+    db.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?').run(
+      'building',
+      now,
+      project.id,
+    );
+    return { kind: 'created' };
+  }).immediate();
 
-  db.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?').run(
-    'building',
-    now,
-    project.id,
-  );
-  })();
+  if (queuedResult.kind === 'existing') {
+    return queuedResult.row;
+  }
 
   // A single in-process worker drains the persisted SQLite queue; no extra service.
-  if (lockedNow) activeBuilds.delete(project.id);
   void pumpDeployQueue();
   return db.prepare('SELECT * FROM deployments WHERE id = ?').get(deploymentId) as DeploymentRow;
-  } catch (err) {
-    if (lockedNow) activeBuilds.delete(project.id);
-    throw err;
-  }
 }
 
 async function pumpDeployQueue(): Promise<void> {
@@ -623,7 +620,7 @@ async function pumpDeployQueue(): Promise<void> {
       const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
       let jobRunArgs: string[] = [];
       try {
-        jobRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
+        jobRunArgs = validateDockerRunArgs(JSON.parse(project.docker_run_args_json));
       } catch {
         const message = 'تنظیمات docker_run_args_json پروژه نامعتبر است.';
         db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
@@ -700,7 +697,7 @@ async function executePipeline(
     // Validate limits before touching an existing container.
     const resourceArgs = project.build_mode !== 'compose' ? projectResourceArgs() : [];
     const containerCommand = validateContainerCommand(JSON.parse(project.container_command_json));
-    const dockerRunArgs = validateContainerCommand(JSON.parse(project.docker_run_args_json));
+    const dockerRunArgs = validateDockerRunArgs(JSON.parse(project.docker_run_args_json));
     setDeployProgress(deploymentId, 'git', 'بررسی اتصال و آخرین کامیت گیتهاب...', 8);
     appendDeployLog(deploymentId, `شروع پایپ‌لاین برای «${project.name}» (${project.slug})`);
     const { owner, repo, canonicalUrl } = parseGitHubRepoUrl(project.repo_url);
@@ -856,13 +853,27 @@ async function executePipeline(
       }
       const repoEnvPath = path.join(workspaceDir, '.env');
       if (fs.existsSync(repoEnvPath)) {
-        activeEnvFilePath = repoEnvPath;
-        appendDeployLog(deploymentId, 'از فایل .env موجود در فضای کاری/مخزن استفاده می‌شود.');
+        try {
+          const repoEnvStat = fs.lstatSync(repoEnvPath);
+          if (!repoEnvStat.isFile() || repoEnvStat.isSymbolicLink()) {
+            throw new Error('symlink or non-regular .env is not allowed');
+          }
+          if (repoEnvStat.size > 256 * 1024) {
+            throw new Error('.env is too large');
+          }
+          const realRepoEnvPath = assertRealPathInside(workspaceDir, '.env', { mustExist: true });
+          const repoEnvContent = fs.readFileSync(realRepoEnvPath, 'utf8');
+          fs.writeFileSync(externalEnvFilePath, repoEnvContent, { mode: 0o600 });
+          activeEnvFilePath = externalEnvFilePath;
+          appendDeployLog(deploymentId, 'از فایل .env موجود در ریپو/ورک‌اسپیس استفاده شد (کپی امن به مسیر مدیریت‌شده).');
+        } catch {
+          appendDeployLog(deploymentId, 'فایل .env موجود در ریپو نادیده گرفته شد (سیملینک یا مسیر نامعتبر).');
+        }
       }
     }
     const composeEnvFileArgs = activeEnvFilePath ? ['--env-file', activeEnvFilePath] : [];
 
-    const privateNets = getResourcePrivateNetworks('project', project.id, project.private_network_id);
+    const privateNets = getResourcePrivateNetworks('project', project.id, project.private_network_id, project.owner_user_id);
     const fallbackNetwork = process.env.DOCKER_NETWORK?.trim() || 'web';
     const primaryNet = privateNets[0]?.docker_name || fallbackNetwork;
 
@@ -892,18 +903,18 @@ async function executePipeline(
             capture,
             baseArgs,
             project.compose_web_service,
-            fallbackNetwork,
+            primaryNet,
             containerName,
             resolveWorkspaceGroupGid(),
           );
-          await ensureDockerNetwork(fallbackNetwork);
+          await ensureDockerNetwork(primaryNet);
           const caddyName = getCaddyContainerName();
-          await connectContainerToNetwork(caddyName, fallbackNetwork);
-          const network = await inspectDockerNetwork(fallbackNetwork);
-          if (!network || !network.containers.some(c => c.name === caddyName || c.id === caddyName)) {
+          const caddyAttached = await connectContainerToNetwork(caddyName, primaryNet);
+          const network = await inspectDockerNetwork(primaryNet);
+          if (!caddyAttached || !network || !network.containers.some(c => c.name === caddyName || c.id === caddyName)) {
             throw new Error('اتصال Caddy به شبکه مشترک تأیید نشد؛ نام کانتینر و شبکه Caddy را بررسی کنید.');
           }
-          appendDeployLog(deploymentId, `سرویس وب Compose: ${ingress.service}؛ شبکه ${fallbackNetwork} و نام ${containerName}.`);
+          appendDeployLog(deploymentId, `سرویس وب Compose: ${ingress.service}؛ شبکه ${primaryNet} و نام ${containerName}.`);
         }
         const effectiveArgs = ingress ? [...baseArgs, '-f', ingress.override] : baseArgs;
         const code = await runCommandSafe('docker', [...effectiveArgs, 'up', ...upFlags], workspaceDir, deploymentId, mergedComposeEnv, secretsToMask);
@@ -1119,7 +1130,10 @@ async function executePipeline(
 
         for (const extraNet of privateNets.slice(1)) {
           appendDeployLog(deploymentId, `اتصال کانتینر به شبکه خصوصی ${extraNet.name} (${extraNet.docker_name})...`);
-          await connectContainerToNetwork(containerName, extraNet.docker_name, [project.slug]);
+          const attached = await connectContainerToNetwork(containerName, extraNet.docker_name, [project.slug]);
+          if (!attached) {
+            throw new Error(`اتصال کانتینر به شبکه ${extraNet.docker_name} ناموفق بود.`);
+          }
         }
       }
     } else if (project.build_mode === 'compose') {
@@ -1184,7 +1198,10 @@ async function executePipeline(
 
       for (const extraNet of privateNets.slice(1)) {
         appendDeployLog(deploymentId, `اتصال کانتینر به شبکه خصوصی ${extraNet.name} (${extraNet.docker_name})...`);
-        await connectContainerToNetwork(containerName, extraNet.docker_name, [project.slug]);
+        const attached = await connectContainerToNetwork(containerName, extraNet.docker_name, [project.slug]);
+        if (!attached) {
+          throw new Error(`اتصال کانتینر به شبکه ${extraNet.docker_name} ناموفق بود.`);
+        }
       }
 
       // Clean up dangling image layers left behind by direct docker build (non-fatal)

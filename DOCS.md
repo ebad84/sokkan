@@ -30,20 +30,20 @@
 
 | پلتفرم | رم پایه (Idle) | کانتینرهای زیرساخت | حداقل VPS عملی | نقاط قوت و محدودیت |
 | :--- | :--- | :--- | :--- | :--- |
-| **سکان (Sokkan)** | ~۸۰ تا ۱۶۵ MB *(+۴۰–۷۰MB با Beszel)* | ۲ (`sokkan-panel`, `caddy`) | ۱ vCPU / ۱–۲ GB RAM | ترکیب PaaS + CI/CD + Caddyfile زنده + CLI، بهینه برای VPSهای کم‌مصرف و شبکه ایران |
+| **سکان (Sokkan)** | ~۸۰ تا ۱۶۵ MB | ۲ (`sokkan-panel`, `caddy`) | ۱ vCPU / ۱–۲ GB RAM | ترکیب PaaS + CI/CD + Caddyfile زنده + CLI، بهینه برای VPSهای کم‌مصرف و شبکه ایران |
 | **Portainer CE** | ~۴۰ تا ۱۰۰ MB *(بدون Proxy/CI)* | ۱ (`portainer`) | ۱ vCPU / ۱ GB RAM | مدیریت عمیق Docker/Swarm، اما بدون CI/CD گیتهاب، بدون Reverse Proxy و بدون SSL خودکار |
 | **Coolify** | ~۷۰۰ MB تا ۱.۴ GB | ۵ تا ۷ *(Laravel, Postgres, Redis, Proxy...)* | ۲ vCPU / ۴ GB RAM | بسیار کامل و چندسروره، اما سنگین برای VPS دوگیگی، کنترل دستی محدود روی Proxy و حساس به تحریم در ایران |
 
 **راهنمای انتخاب سایز VPS برای سکان:**
 - **VPS یک گیگابایتی (+ ۲GB Swap):** مناسب اجرای سکان + ۲ تا ۳ سرویس سبک (سایت استاتیک، API سبک Go/Node، Memos، Vaultwarden).
-- **VPS دو گیگابایتی (+ ۲GB Swap — هدف اصلی سکان):** بیش از ۱.۵GB رم آزاد؛ مناسب اجرای هم‌زمان چندین پروژه Node/Python + PostgreSQL + Redis + n8n + Beszel.
+- **VPS دو گیگابایتی (+ ۲GB Swap — هدف اصلی سکان):** بیش از ۱.۵GB رم آزاد؛ مناسب اجرای هم‌زمان چندین پروژه Node/Python + PostgreSQL + Redis + n8n.
 - **VPS چهار گیگابایتی به بالا:** بدون محدودیت برای بیلدهای سنگین Next.js/Rust و تعداد زیاد میکروسرویس و دیتابیس.
 
 ---
 
 ## ۲. معماری کلی سیستم و جریان ترافیک
 
-تمام سرویس‌ها روی یک شبکه داخلی مشترک داکر به نام **`web`** قرار دارند. فقط کانتینر `caddy` پورت‌های `80` و `443` را روی سرور باز می‌کند و بقیه سرویس‌ها پشت آن ایزوله هستند:
+هر کاربر یک **شبکه شخصی اختصاصی** (`sokkan-owner-<hash>`) دارد و پروژه‌ها/سرویس‌های او به‌صورت خودکار روی همان شبکه اجرا می‌شوند؛ شبکه `web` برای ارتباط Caddy و پنل و سازگاری منابع قدیمی حفظ شده است. فقط کانتینر `caddy` پورت‌های `80` و `443` را روی سرور باز می‌کند و Caddy برای مسیریابی دامنه‌ها به شبکه شخصی/خصوصی هر منبع متصل می‌شود. مالک شبکه (یا ادمین) می‌تواند یک پروژه/سرویس مشخص را به شبکه دیگری متصل کند یا با «افزودن دسترسی کاربر» به کاربر دیگری اجازه دهد منابع خودش را به آن شبکه وصل کند.
 
 ```text
 Internet / User / GitHub Webhook
@@ -67,17 +67,16 @@ Internet / User / GitHub Webhook
             │
             ▼ (Optional lightweight companion)
 ┌──────────────────────────────────────────────────────────┐
-│ beszel (:8090) + beszel-agent (socket)  [status.<domain>]│
 │ Optional: uptime-kuma (:3001)           [kuma.<domain>]  │
 └──────────────────────────────────────────────────────────┘
 ```
 
 ### نکته بسیار مهم درباره پورت‌ها (چرا تداخل پیش نمی‌آید؟)
-در حالت `Dockerfile`، سکان هنگام اجرای کانتینر پروژه از `-p` (پورت Host) استفاده **نمی‌کند**؛ فقط کانتینر را با نام یکتای `sokkan-<slug>` به شبکه داخلی `web` وصل می‌کند.
+در حالت `Dockerfile`، سکان هنگام اجرای کانتینر پروژه از `-p` (پورت Host) استفاده **نمی‌کند**؛ فقط کانتینر را با نام یکتای `sokkan-<slug>` به شبکه شخصی مالک (یا شبکه خصوصی انتخاب‌شده) وصل می‌کند و Caddy را هم به همان شبکه متصل می‌کند.
 - بنابراین می‌توانید هم‌زمان ۱۰ پروژه داشته باشید که همه داخل کانتینر خود روی پورت `80` یا `3000` گوش می‌دهند و **هیچ تداخلی رخ نمی‌دهد**؛ چون هر کانتینر IP و نام DNS اختصاصی خودش را دارد (`sokkan-app1:80`، `sokkan-app2:80`).
 - **تنها موارد تداخل:**
   1. **دامنه تکراری در Caddy** (مثلاً دو پروژه یا سرویس با دامنه `app.example.com`) که سکان در سطح API جلوی آن را می‌گیرد (`409 Conflict`).
-  2. **استفاده از `ports:` در `docker-compose.yml` پروژه‌ها:** اگر پروژه شما حالت `compose` دارد، بهتر است به‌جای `ports:` از `expose:` و اتصال به شبکه خارجی `web` استفاده کند تا پورت‌های Host اشغال نشوند.
+  2. **استفاده از `ports:` در `docker-compose.yml` پروژه‌ها:** اگر پروژه شما حالت `compose` دارد، بهتر است به‌جای `ports:` از `expose:` استفاده کند تا پورت‌های Host اشغال نشوند؛ سرویس وب انتخاب‌شده به‌صورت خودکار به شبکه اصلی متصل می‌شود.
 
 ---
 
@@ -87,14 +86,13 @@ Internet / User / GitHub Webhook
 | مسیر فایل | مسئولیت |
 | :--- | :--- |
 | `/server.ts` | نقطه ورود سرور (پورت `3000`)؛ تعریف تمام روت‌های API، میدلور احراز هویت، مدیریت کوکی نشست ۳۰ روزه (`sokkan_session`)، Webhook گیتهاب (با `express.raw` قبل از `express.json`) و سرو فرانت‌اند در پروداکشن. |
-| `/server/db.ts` | اتصال `better-sqlite3` در `data/panel.db` (با حالت WAL)، تعریف جداول (`settings`, `projects`, `deployments`, `services`, `caddy_snapshots`, `metric_samples`) و بارگذاری اولیه `Caddyfile` از دیسک. |
+| `/server/db.ts` | اتصال `better-sqlite3` در `data/panel.db` (با حالت WAL)، تعریف جداول (`settings`, `projects`, `deployments`, `services`, `private_networks`, `network_attachments`, `network_grants`, `caddy_snapshots`, `metric_samples`) و بارگذاری اولیه `Caddyfile` از دیسک. |
 | `/server/crypto.ts` | هش رمز مدیر با `scrypt`، امضای توکن نشست با `HMAC-SHA256`، رمزنگاری اسرار (`AES-256-GCM`) برای توکن گیتهاب / Webhook Secret / Env پروژه، و اعتبارسنجی امضای `X-Hub-Signature-256` گیتهاب. |
 | `/server/cicd.ts` | موتور کامل CI/CD: کلون/فچ گیت، نوشتن امن `.env` با پرمیشن `0600`، اجرای `docker build`/`docker run` یا `docker compose up -d --build`، پخش زنده لاگ‌ها روی `EventEmitter` برای SSE، و زمان‌بند پس‌زمینه (Polling گیتهاب هر ۳۰ ثانیه + نمونه‌برداری متریک سیستم هر ۶۰ ثانیه). |
 | `/server/caddy.ts` | مدیریت `Caddyfile`؛ تولید خودکار بلوک `# BEGIN MANAGED ROUTES ... # END MANAGED ROUTES`، اعتبارسنجی و Reload زنده با اولویت `admin_api` ← **`docker_exec` (`docker exec caddy caddy validate/reload`)** ← `cli`، همراه با Rollback خودکار در صورت خطا. |
 | `/server/docker.ts` | ارتباط با Docker Engine و اجرای امن دستورات Docker (`execFile` بدون shell injection) برای لیست کانتینرها، آمار زنده، لاگ کانتینر، فضای دیسک (`docker system df`)، پاک‌سازی ایمن (`prune`) و متریک‌های سیستم عامل (CPU/RAM/Disk). |
 | `/server/github.ts` | پارس آدرس مخازن گیتهاب (HTTPS/SSH/owner-repo)، تحلیل خودکار مخزن از GitHub API (تشخیص `Dockerfile`/`compose`، استخراج `EXPOSE` و کلیدهای `.env.example`) و بررسی آخرین کامیت برای Polling. |
-| `/server/beszel.ts` | اتصال اختیاری به API داخلی Beszel (`http://beszel:8090` — PocketBase) برای نمایش تاریخچه نموداری CPU/RAM/Disk/Network در داشبورد. |
-| `/server/templates.ts` | کاتالوگ سرویس‌ها و دیتابیس‌های آماده یک‌کلیکه (PostgreSQL، Redis، MariaDB، MongoDB، n8n، MinIO، Uptime Kuma، Memos، Vaultwarden، Adminer) و موتور راه‌اندازی آن‌ها با Volume دائمی و سقف رم. |
+| `/server/templates.ts` | کاتالوگ سرویس‌ها و دیتابیس‌های آماده یک‌کلیکه (PostgreSQL، Redis، MariaDB، MongoDB، n8n، MinIO، Uptime Kuma، Memos، Vaultwarden، Adminer) و موتور راه‌اندازی آن‌ها با Volume دائمی و محدودیت رم/CPU/PID. |
 | `/server/bootstrap.ts` | ژنراتور کاملاً انگلیسی فایل‌های آماده نصب (`bootstrap-vps.sh`، `docker-compose.yml`، `Dockerfile`) برای بخش «راه‌اندازی و بکاپ» پنل. |
 
 ### فرانت‌اند (React 19 + Vite + Tailwind CSS v4 — فارسی RTL)
@@ -106,19 +104,19 @@ Internet / User / GitHub Webhook
 | `/src/api.ts` | کلاینت `apiFetch` (ارسال خودکار کوکی و هدر `X-Panel-Token`) و کلاینت `streamDeploymentLogs` برای خواندن استریم SSE لاگ‌های بیلد. |
 | `/src/types.ts` | تایپ‌های مشترک TypeScript بین فرانت‌اند و پاسخ‌های API. |
 | `/src/components/AuthGate.tsx` | صفحه ورود و تنظیم رمز اولیه مدیر (لایه دوم احراز هویت). |
-| `/src/components/OverviewPage.tsx` | داشبورد نمای کلی: مصرف زنده CPU/RAM/Disk، نمودار تاریخچه (محلی یا Beszel)، تنظیم اتصال Beszel و لیست آخرین دیپلوی‌ها. |
+| `/src/components/OverviewPage.tsx` | داشبورد نمای کلی: مصرف زنده CPU/RAM/Disk، نمودار تاریخچه ۴ ساعت اخیر نمونه‌گیری داخلی (محلی)، بررسی آپدیت و لیست آخرین دیپلوی‌ها. |
 | `/src/components/ProjectsPage.tsx` | مدیریت پروژه‌ها: فرم اتصال مخزن گیتهاب (پر شدن خودکار نام و اسلاگ از انتهای لینک ریپو)، ورود یکجای `.env`، تحلیل خودکار مخزن، ویرایش تنظیمات/Webhook و دراور زنده لاگ دیپلوی. |
 | `/src/components/TemplatesPage.tsx` | کاتالوگ نصب یک‌کلیکه سرویس‌های آماده و دیتابیس‌ها با تولید خودکار رمز امن، نمایش رشته اتصال داخلی و کنترل Start/Stop/Restart/Redeploy/Delete. |
 | `/src/components/ContainersPage.tsx` | جایگزین Portainer: لیست کانتینرهای داکر، آمار زنده مصرف، پاک‌سازی کش و ایمیج‌های قدیمی (`docker system df` / `prune`)، مشاهده لاگ و کنترل کانتینرها. |
 | `/src/components/CaddyPage.tsx` | ویرایشگر زنده `Caddyfile` کلی، جدول مسیرهای مدیریت‌شده پروژه‌ها و سرویس‌ها، اعتبارسنجی، Reload و تاریخچه Rollback. |
-| `/src/components/ProvisioningPage.tsx` | تولید اسکریپت راه‌اندازی VPS و خروجی/بازیابی بکاپ JSON تنظیمات پنل. |
+| `/src/components/ProvisioningPage.tsx` | تولید اسکریپت راه‌اندازی VPS و خروجی/بازیابی بکاپ کامل رمزنگاری‌شده JSON تنظیمات پنل. |
 
 ### زیرساخت، CLI و استقرار (Deployment & CLI Files)
 | فایل | توضیح |
 | :--- | :--- |
-| `/bin/sokkan` | ابزار خط فرمان سراسری `sokkan` (نصب‌شده در `/usr/local/bin/sokkan`) برای مدیریت استک، آپدیت، لاگ، Reload Caddy، بکاپ، تمیزکاری دیسک و عیب‌یابی (`doctor`). |
-| `/Dockerfile` | بیلد دومرحله‌ای روی `node:22-bookworm-slim` (با فال‌بک میرور دبیان ابر آروان)، کپی باینری `docker` و `docker-compose` از `docker:cli` (بدون نیاز به Alpine APK) و نصب پکیج‌ها با `--legacy-peer-deps`. |
-| `/docker-compose.yml` | استک کامل: `caddy:2`، `sokkan-panel`، `beszel`، و پروفایل‌های اختیاری `agent` (`beszel-agent`) و `kuma` (`uptime-kuma`) با محدودیت رم (`mem_limit`) و شبکه مشترک `web`. |
+| `/bin/sokkan` | ابزار خط فرمان سراسری `sokkan` (نصب‌شده در `/usr/local/bin/sokkan`) برای مدیریت استک، آپدیت، rollback، لاگ، Reload Caddy، بکاپ، تمیزکاری دیسک و عیب‌یابی (`doctor`). |
+| `/Dockerfile` | بیلد دومرحله‌ای روی `node:22.22-bookworm-slim` (با فال‌بک میرور دبیان ابر آروان)، کپی باینری `docker` و `docker-compose` از `docker:29.10.2-cli` (بدون نیاز به Alpine APK) و نصب پکیج‌ها با `--legacy-peer-deps`. |
+| `/docker-compose.yml` | استک کامل: `caddy:2.11.9`، `sokkan-panel`، و پروفایل اختیاری `kuma` (`louislam/uptime-kuma:2.5.13`) با محدودیت رم (`mem_limit`) و شبکه `web`. |
 | `/bootstrap-vps.sh` | اسکریپت کاملاً انگلیسی نصب صفر تا صد روی VPS جدید اوبونتو/دبیان (سازگار با ایران): Swap ۲GB، فایروال UFW، نصب `docker.io` + `docker-compose-v2`، تنظیم رجیستری میرورهای ایرانی، ساخت `Caddyfile` اولیه و نصب دستور `sokkan`. |
 
 ---
@@ -129,14 +127,25 @@ Internet / User / GitHub Webhook
    - **لایه اول (در لبه سرور توسط Caddy):** `basic_auth` روی دامنه پنل با هش `bcrypt`. مسیر `/api/webhooks/*` با `@panel_protected { not path /api/webhooks/* }` از Basic Auth مستثنی شده تا گیتهاب بتواند Webhook بفرستد (امنیت Webhook با امضای `HMAC-SHA256` تضمین می‌شود).
    - **لایه دوم (در اپلیکیشن سکان):** رمز عبور مدیر (هش‌شده با `scrypt` در SQLite یا تنظیم‌شده با `PANEL_ADMIN_PASSCODE`). پس از ورود، یک کوکی **`HttpOnly; SameSite=Lax`** (`sokkan_session`) با اعتبار **۳۰ روز** (`SESSION_TTL_DAYS`) ست می‌شود و در هدر هم از `X-Panel-Token` پشتیبانی می‌شود تا هرگز با هدر `Authorization: Basic` مرورگر تداخل نکند.
 
-2. **چرا روی دامنه Beszel (`status.<domain>`) نباید `basic_auth` گذاشت؟**
-   - Beszel روی PocketBase کار می‌کند که خودش برای JWT از هدر `Authorization` استفاده می‌کند. اگر Caddy روی دامنه Beszel `basic_auth` داشته باشد، مرورگر هدر `Authorization: Basic ...` را به PocketBase می‌فرستد و PocketBase خطای `401 Missing or invalid authentication` برمی‌گرداند. Beszel خودش سیستم لاگین داخلی دارد.
+2. **ایزوله‌سازی شبکه‌ای کاربران:**
+   - هر کاربر شبکه شخصی خودکار (`sokkan-owner-<hash>`) دارد و منابعش روی آن شبکه اجرا می‌شوند؛ کاربران دیگر به‌صورت پیش‌فرض به آن دسترسی ندارند.
+   - ادمین یا مالک شبکه می‌تواند پروژه/سرویس یا کاربر مشخصی را به شبکه‌اش متصل کند؛ اتصال‌های شبکه در جدول `network_attachments` و دسترسی کاربران در `network_grants` نگهداری می‌شوند. منابع قدیمی تا زمان دیپلوی مجدد روی `web` می‌مانند.
 
-3. **چرا Reload کانتینر Caddy از طریق `docker exec` انجام می‌شود؟**
+3. **جلوگیری از نشت Secret از طریق `.env` مخزن:**
+   - فایل `.env` داخل ریپو فقط در صورت regular file بودن (نه symlink)، داخل workspace بودن و حجم محدود خوانده و به مسیر مدیریت‌شده `data/project-envs/<slug>.env` کپی می‌شود؛ Docker هرگز مستقیم symlink را دنبال نمی‌کند.
+
+4. **اعتبارسنجی امنیتی `dockerRunArgs`:**
+   - پرچم‌های خطرناک (`--privileged`, `--cap-add`, `--network host`, `--pid=host`, `--volume`/`--mount`, `--env-file`, `--security-opt` و پرچم‌های دورزننده محدودیت منابع) رد می‌شوند.
+
+5. **بکاپ و بازیابی:**
+   - بکاپ JSON فقط با رمز عبور حداقل ۸ کاراکتری (AES-256-GCM) قابل تهیه است؛ رمز عبور در export/import یکسان (trim‌شده) پردازش می‌شود.
+   - شبکه‌های شخصی خودکار در بکاپ صادر نمی‌شوند و در سرور مقصد پس از بازیابی ساخته می‌شوند.
+
+6. **چرا Reload کانتینر Caddy از طریق `docker exec` انجام می‌شود؟**
    - وقتی `sokkan-panel` از داخل شبکه داکر به `http://caddy:2019` درخواست می‌فرستد، Caddy Admin API به دلیل محافظت `Host` header درخواست با `Host: caddy:2019` را با `403 Forbidden` رد می‌کند.
    - برای حل دائمی و امن این مسئله، `server/caddy.ts` به‌طور خودکار وجود کانتینر `caddy` را بررسی کرده و اعتبارسنجی و Reload را مستقیم با `docker exec caddy caddy validate ...` و `docker exec caddy caddy reload ...` انجام می‌دهد (بدون نیاز به باز کردن Admin API روی شبکه).
 
-4. **رمزنگاری داده‌های حساس در دیتابیس:**
+7. **رمزنگاری داده‌های حساس در دیتابیس:**
    - توکن‌های GitHub، کلیدهای Webhook و متغیرهای `.env` پروژه‌ها قبل از ذخیره در `panel.db` با `AES-256-GCM` و کلید `DATA_ENCRYPTION_KEY` (موجود در `/opt/sokkan/.env`) رمزنگاری می‌شوند.
    - **مهم:** فایل `/opt/sokkan/.env` را در بکاپ امن نگه دارید؛ بدون `DATA_ENCRYPTION_KEY` اسرار رمزنگاری‌شده در `panel.db` قابل رمزگشایی نیستند.
 
@@ -165,14 +174,8 @@ sokkan logs caddy 100      # لاگ زنده کانتینر Caddy
 sokkan reload-caddy        # اعتبارسنجی و Reload زنده Caddyfile
 sokkan prune               # پاک‌سازی ایمیج‌ها و کش بیلد بلااستفاده
 sokkan backup              # تهیه فایل بکاپ tar.gz از data/ و caddy/ و .env
+sokkan rollback            # بازگشت به کامیت پیش از آخرین آپدیت در صورت بروز مشکل
 sokkan doctor              # عیب‌یابی سلامت سرور، داکر و Caddy
-```
-
-### فعال‌سازی Beszel Agent برای نمودار تاریخچه سرور
-1. وارد `https://status.<your-domain>` شوید، روی **Add System** بزنید و `Host/IP` را `/beszel_socket/beszel.sock` بگذارید.
-2. Public Key داده‌شده را کپی کرده و روی VPS اجرا کنید:
-```bash
-sokkan enable-agent
 ```
 
 ### تنظیم یک پروژه تست سریع (بدون نیاز به دانلود پکیج)
@@ -201,7 +204,7 @@ npm run build    # بیلد فرانت‌اند در dist/
 ### ایده اول برای توسعه بعدی: اتصال مستقیم به API ابر آروان (ArvanCloud CDN & DNS)
 ساختار پیشنهادی برای پیاده‌سازی این ویژگی در آینده:
 1. **ماژول جدید `/server/arvan.ts`:**
-   - ذخیره امن `API Key` ابر آروان و `Base Domain` + `Server IP` در جدول `settings` با `encryptSecret()` (دقیقاً به الگوی `/server/beszel.ts`).
+   - ذخیره امن `API Key` ابر آروان و `Base Domain` + `Server IP` در جدول `settings` با `encryptSecret()` (دقیقاً به الگوی `/server/crypto.ts`).
    - متدهای API ابر آروان (`https://napi.arvancloud.ir/cdn/4.0/domains/{domain}/dns-records`):
      - `listDnsRecords()` برای مشاهده رکوردهای موجود.
      - `upsertARecord(subdomain, ip, cloud)` برای ساخت یا آپدیت خودکار رکورد `A` هنگام افزودن دامنه به پروژه در سکان.

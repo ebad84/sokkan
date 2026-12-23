@@ -1,7 +1,7 @@
-FROM docker:cli AS dockercli
+FROM docker:29.10.2-cli AS dockercli
 
 # Bootstrap system CA trust from Node's bundled Mozilla roots before apt uses HTTPS.
-FROM node:22-bookworm-slim AS nodebase
+FROM node:22.22-bookworm-slim AS nodebase
 RUN node -e 'const fs = require("node:fs"); const roots = require("node:tls").rootCertificates; if (!roots.length) throw new Error("Node CA roots are unavailable"); fs.mkdirSync("/etc/ssl/certs", { recursive: true }); fs.writeFileSync("/etc/ssl/certs/ca-certificates.crt", roots.join("\n") + "\n");'
 
 FROM nodebase AS builder

@@ -18,6 +18,11 @@ export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
 }
 
+export function notifyUnauthorized(): void {
+  inMemoryToken = null;
+  unauthorizedHandler?.();
+}
+
 export function getAuthToken(): string | null {
   return inMemoryToken;
 }
@@ -97,6 +102,11 @@ export function streamDeploymentLogs(
         headers,
         signal: controller.signal,
       });
+      if (res.status === 401) {
+        notifyUnauthorized();
+        callbacks.onError('نشست شما منقضی شده است؛ لطفاً دوباره وارد شوید.');
+        return;
+      }
       if (!res.ok || !res.body) {
         callbacks.onError('اتصال به جریان لاگ‌ها برقرار نشد.');
         return;

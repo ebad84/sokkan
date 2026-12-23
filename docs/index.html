@@ -1257,13 +1257,6 @@
                     <td>فضای دیسک اولیه: ~۳۵۰ تا ۵۰۰ MB</td>
                   </tr>
                   <tr>
-                    <td class="mono">beszel + beszel-agent (اختیاری)</td>
-                    <td>~۴۰ تا ۷۰ MB</td>
-                    <td class="mono">200m + 100m</td>
-                    <td>&lt; ۱٪</td>
-                    <td>مانیتورینگ و نمودار تاریخچه سرور</td>
-                  </tr>
-                  <tr>
                     <td class="mono">uptime-kuma (اختیاری)</td>
                     <td>~۸۰ تا ۱۵۰ MB</td>
                     <td class="mono">250m</td>
@@ -1450,11 +1443,12 @@ sudo bash bootstrap-vps.sh</pre>
             html:
               '<span class="t-prompt">$</span> sudo git clone https://github.com/ebad84/sokkan.git /opt/sokkan\n' +
               '<span class="t-prompt">$</span> cd /opt/sokkan && sudo bash bootstrap-vps.sh\n\n' +
-              '<span class="t-muted">[1/7]</span> Installing docker.io & docker-compose-v2...\n' +
-              '<span class="t-muted">[2/7]</span> Configuring Iranian Docker registry mirrors...\n' +
-              '<span class="t-muted">[3/7]</span> Enabling 2G swapfile & UFW firewall (22, 80, 443)...\n' +
-              '<span class="t-muted">[6/7]</span> Installing global CLI to /usr/local/bin/sokkan...\n' +
-              '<span class="t-ok">OK: Sokkan stack is live on https://sokkan.example.com</span>',
+              '<span class="t-muted">[1/11]</span> Updating system and installing base packages...\n' +
+              '<span class="t-muted">[7/11]</span> Installing Docker from Ubuntu repository...\n' +
+              '<span class="t-muted">[8/11]</span> Configuring Iranian registry mirrors...\n' +
+              '<span class="t-muted">[10/11]</span> Generating .env, Caddyfile, and installing sokkan CLI...\n' +
+              '<span class="t-muted">[11/11]</span> Validating Caddyfile and starting stack...\n' +
+              '<span class="t-ok">Sokkan is UP and healthy! https://sokkan.example.com</span>',
           },
           status: {
             copy: 'sokkan status',
@@ -1463,8 +1457,7 @@ sudo bash bootstrap-vps.sh</pre>
               '<span class="t-muted">NAME           STATUS          MEM USAGE / LIMIT    CPU %</span>\n' +
               'sokkan-panel   Up 14 days      88.4MiB / 300MiB     0.18%\n' +
               'caddy          Up 14 days      26.1MiB / 150MiB     0.04%\n' +
-              'beszel         Up 14 days      34.0MiB / 200MiB     0.09%\n' +
-              '<span class="t-ok">Total stack RAM: ~148 MiB (1.85 GiB free on 2GB VPS)</span>',
+              '<span class="t-ok">Total stack RAM: ~114 MiB (1.88 GiB free on 2GB VPS)</span>',
           },
           update: {
             copy: 'sokkan update',

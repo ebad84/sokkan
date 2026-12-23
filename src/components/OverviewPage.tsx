@@ -25,10 +25,9 @@ import {
   getElapsedSeconds,
   useLiveNow,
 } from '../lib/deployProgress';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useState } from 'react';
 import { apiFetch } from '../api';
 import type {
-  BeszelConfig,
   Deployment,
   NavTab,
   Project,
@@ -41,13 +40,11 @@ interface OverviewPageProps {
   loading: boolean;
   projects: Project[];
   deployments: Deployment[];
-  beszelConfig: BeszelConfig | null;
   isAdmin: boolean;
   networksCount: number;
   onRefresh: () => void;
   onNavigate: (tab: NavTab) => void;
   onInspectDeployment: (deploymentId: string) => void;
-  onBeszelSaved: () => void;
 }
 
 function formatUptime(seconds: number): string {
@@ -152,23 +149,12 @@ export function OverviewPage({
   loading,
   projects,
   deployments,
-  beszelConfig,
   isAdmin,
   networksCount,
   onRefresh,
   onNavigate,
   onInspectDeployment,
-  onBeszelSaved,
 }: OverviewPageProps) {
-  const [showBeszelForm, setShowBeszelForm] = useState(false);
-  const [beszelEnabled, setBeszelEnabled] = useState(beszelConfig?.enabled ?? false);
-  const [beszelUrl, setBeszelUrl] = useState(beszelConfig?.url ?? '');
-  const [beszelEmail, setBeszelEmail] = useState(beszelConfig?.email ?? '');
-  const [beszelPassword, setBeszelPassword] = useState('');
-  const [savingBeszel, setSavingBeszel] = useState(false);
-  const [beszelMsg, setBeszelMsg] = useState('');
-  const [beszelErr, setBeszelErr] = useState('');
-
   // Sokkan version & update check state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
@@ -176,13 +162,6 @@ export function OverviewPage({
   const activeDeployments = deployments.filter((d) => d.status === 'building');
   const liveNowMs = useLiveNow(activeDeployments.length > 0);
   const [copiedCmd, setCopiedCmd] = useState<'primary' | 'fallback' | null>(null);
-
-  useEffect(() => {
-    if (!beszelConfig) return;
-    setBeszelEnabled(beszelConfig.enabled);
-    setBeszelUrl(beszelConfig.url);
-    setBeszelEmail(beszelConfig.email);
-  }, [beszelConfig]);
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
@@ -209,42 +188,6 @@ export function OverviewPage({
     }
   };
 
-  const handleSaveBeszel = async (e: FormEvent) => {
-    e.preventDefault();
-    setSavingBeszel(true);
-    setBeszelErr('');
-    setBeszelMsg('');
-    try {
-      const res = await apiFetch<{ telemetry: { connected: boolean; error?: string } }>(
-        '/api/integrations/beszel',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            enabled: beszelEnabled,
-            url: beszelUrl,
-            email: beszelEmail,
-            password: beszelPassword || undefined,
-          }),
-        },
-      );
-      setBeszelPassword('');
-      if (res.telemetry.error) {
-        setBeszelErr(res.telemetry.error);
-      } else {
-        setBeszelMsg(
-          res.telemetry.connected
-            ? 'اتصال به سرور Beszel برقرار شد و تاریخچه منابع همگام‌سازی شد.'
-            : 'تنظیمات ذخیره شد.',
-        );
-      }
-      onBeszelSaved();
-    } catch (err) {
-      setBeszelErr(err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات Beszel');
-    } finally {
-      setSavingBeszel(false);
-    }
-  };
-
   if (loading && !status) {
     return (
       <div className="space-y-6">
@@ -259,15 +202,11 @@ export function OverviewPage({
   }
 
   const host = status?.hostMetrics;
-  const beszelHistory = status?.beszel?.connected ? status.beszel.history : [];
-  const chartPoints =
-    beszelHistory.length >= 2
-      ? beszelHistory.map((h) => ({ label: h.created, cpu: h.cpu, mem: h.memPercent }))
-      : (status?.recentSamples ?? []).map((s) => ({
-          label: s.sampled_at,
-          cpu: s.cpu_percent,
-          mem: s.mem_percent,
-        }));
+  const chartPoints = (status?.recentSamples ?? []).map((s) => ({
+    label: s.sampled_at,
+    cpu: s.cpu_percent,
+    mem: s.mem_percent,
+  }));
 
   const projectMap = new Map(projects.map((p) => [p.id, p]));
 
@@ -618,129 +557,19 @@ export function OverviewPage({
         )}
       </div>
 
-      {/* Resource Telemetry + Optional Beszel API */}
+      {/* Resource Telemetry */}
       <div className="bg-[#111827] border border-[#1F2937] rounded-xl p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-slate-100">
-              روند مصرف منابع سرور
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {status?.beszel?.connected
-                ? 'منبع داده: API تاریخچه Beszel Hub'
-                : 'منبع داده: پایشگر داخلی سرور (با امکان اتصال اختیاری به Beszel)'}
-            </p>
-          </div>
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => setShowBeszelForm((v) => !v)}
-              className="px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0B0F17] border border-[#1F2937] hover:border-sky-500/50 rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start"
-            >
-              {status?.beszel?.connected ? 'تنظیمات اتصال Beszel (متصل)' : 'اتصال به API ابزار Beszel'}
-            </button>
-          )}
+        <div>
+          <h2 className="text-base font-semibold text-slate-100">
+            ?????? ????? ??????? ????
+          </h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            ???? ????: ?????????? ????? ???? (?????? ? ???? ????)
+          </p>
         </div>
-
-        {isAdmin && showBeszelForm && (
-          <form
-            onSubmit={handleSaveBeszel}
-            className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-4 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200">
-                پیکربندی اختیاری Beszel Hub API
-              </span>
-              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={beszelEnabled}
-                  onChange={(e) => setBeszelEnabled(e.target.checked)}
-                  className="accent-sky-500"
-                />
-                فعال‌سازی خواندن تاریخچه از Beszel
-              </label>
-            </div>
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              سرویس Beszel به‌صورت پیش‌فرض روی سرور غیرفعال است تا رم کمتری مصرف شود. هر زمان نیاز داشتید، با دستور{' '}
-              <code className="font-mono text-sky-300 bg-[#111827] px-1.5 py-0.5 rounded" dir="ltr">
-                sokkan enable-beszel
-              </code>{' '}
-              آن را فعال و با{' '}
-              <code className="font-mono text-slate-300 bg-[#111827] px-1.5 py-0.5 rounded" dir="ltr">
-                sokkan disable-beszel
-              </code>{' '}
-              غیرفعال کنید.
-            </p>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">آدرس Beszel Hub</label>
-                <input
-                  type="url"
-                  value={beszelUrl}
-                  onChange={(e) => setBeszelUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8090"
-                  className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-500"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">ایمیل حساب Beszel</label>
-                <input
-                  type="email"
-                  value={beszelEmail}
-                  onChange={(e) => setBeszelEmail(e.target.value)}
-                  placeholder="admin@example.com"
-                  className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-500"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">
-                  رمز عبور {beszelConfig?.hasPassword ? '(ذخیره شده - برای تغییر وارد کنید)' : ''}
-                </label>
-                <input
-                  type="password"
-                  value={beszelPassword}
-                  onChange={(e) => setBeszelPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-500"
-                />
-              </div>
-            </div>
-            {beszelErr && <div className="text-xs text-red-400">{beszelErr}</div>}
-            {beszelMsg && <div className="text-xs text-emerald-400">{beszelMsg}</div>}
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={savingBeszel}
-                className="px-4 py-2 text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-              >
-                {savingBeszel ? 'در حال تست و ذخیره...' : 'ذخیره و آزمایش اتصال'}
-              </button>
-            </div>
-          </form>
-        )}
 
         <TelemetryChart points={chartPoints} />
 
-        {status?.beszel?.connected && status.beszel.systems.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-[#1F2937]">
-            {status.beszel.systems.map((sys) => (
-              <div
-                key={sys.id}
-                className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-3.5 flex items-center justify-between text-xs"
-              >
-                <div>
-                  <div className="font-semibold text-slate-100">{sys.name}</div>
-                  <div className="text-slate-400 font-mono mt-0.5">{sys.host}</div>
-                </div>
-                <div className="text-left font-mono tabular-nums text-slate-300">
-                  <div>CPU {sys.cpu}%</div>
-                  <div className="text-slate-400">RAM {sys.memPercent}%</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </div>
 
       {/* Recent Deployments */}

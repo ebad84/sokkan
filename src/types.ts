@@ -43,6 +43,7 @@ export interface PrivateNetworkProjectMember {
   domain: string;
   caddyEnabled: boolean;
   status: string;
+  ownerUserId?: string;
   internalHost: string;
   aliasHost: string;
   ipv4Address: string | null;
@@ -60,6 +61,7 @@ export interface PrivateNetworkServiceMember {
   domain: string;
   caddyEnabled: boolean;
   status: string;
+  ownerUserId?: string;
   internalHost: string;
   aliasHost: string;
   connectionUrl: string;
@@ -78,6 +80,8 @@ export interface PrivateNetwork {
   description: string;
   subnet: string;
   internalOnly: boolean;
+  isPersonal?: boolean;
+  grants?: Array<{ userId: string; username: string }>;
   dockerExists: boolean;
   dockerContainerCount: number;
   projects: PrivateNetworkProjectMember[];
@@ -124,34 +128,6 @@ export interface MetricSample {
   mem_percent: number;
   disk_percent: number;
   sampled_at: string;
-}
-
-export interface BeszelSystemSummary {
-  id: string;
-  name: string;
-  host: string;
-  status: string;
-  cpu: number;
-  memPercent: number;
-  diskPercent: number;
-  uptime: number;
-  updated: string;
-}
-
-export interface BeszelStatPoint {
-  created: string;
-  cpu: number;
-  memPercent: number;
-  diskPercent: number;
-  netSentMb: number;
-  netRecvMb: number;
-}
-
-export interface BeszelTelemetry {
-  connected: boolean;
-  error?: string;
-  systems: BeszelSystemSummary[];
-  history: BeszelStatPoint[];
 }
 
 export interface AppVersionInfo {
@@ -204,7 +180,6 @@ export interface SystemStatus {
   };
   hostMetrics: HostMetrics;
   recentSamples: MetricSample[];
-  beszel: BeszelTelemetry;
 }
 
 export interface Project {
@@ -439,13 +414,6 @@ export interface CaddyState {
   snapshots: CaddySnapshot[];
   caddyStatus: { reachable: boolean; mode: 'admin_api' | 'docker_exec' | 'cli' | 'none' };
   routes: CaddyRouteItem[];
-}
-
-export interface BeszelConfig {
-  enabled: boolean;
-  url: string;
-  email: string;
-  hasPassword: boolean;
 }
 
 export type NavTab =

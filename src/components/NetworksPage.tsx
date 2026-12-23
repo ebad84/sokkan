@@ -28,6 +28,7 @@ import type {
 interface NetworksPageProps {
   projects: Project[];
   isAdmin: boolean;
+  currentUserId?: string;
   onNetworksChanged: () => void;
   onNavigate: (tab: NavTab) => void;
   onInspectDeployment: (deploymentId: string) => void;
@@ -58,6 +59,7 @@ function suggestEnvVarKey(
 export function NetworksPage({
   projects,
   isAdmin,
+  currentUserId,
   onNetworksChanged,
   onNavigate,
   onInspectDeployment,
@@ -83,6 +85,8 @@ export function NetworksPage({
   // Attach inline state per network
   const [attachSelection, setAttachSelection] = useState<Record<string, string>>({});
   const [attachingNetId, setAttachingNetId] = useState<string | null>(null);
+  const [grantUsername, setGrantUsername] = useState<Record<string, string>>({});
+  const [grantingNetId, setGrantingNetId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -220,6 +224,43 @@ export function NetworksPage({
       onNetworksChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'قطع اتصال از شبکه ناموفق بود');
+    }
+  };
+
+  const handleGrantUser = async (networkId: string) => {
+    const username = (grantUsername[networkId] ?? '').trim();
+    if (!username) return;
+    setGrantingNetId(networkId);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/networks/${encodeURIComponent(networkId)}/grants`, {
+        method: 'POST',
+        body: JSON.stringify({ username }),
+      });
+      setGrantUsername((prev) => ({ ...prev, [networkId]: '' }));
+      setNotice('دسترسی کاربر به شبکه اضافه شد.');
+      await loadData();
+      onNetworksChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'افزودن دسترسی کاربر ناموفق بود');
+    } finally {
+      setGrantingNetId(null);
+    }
+  };
+
+  const handleRevokeGrant = async (networkId: string, userId: string) => {
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/networks/${encodeURIComponent(networkId)}/grants/${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+      });
+      setNotice('دسترسی کاربر حذف شد.');
+      await loadData();
+      onNetworksChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'حذف دسترسی کاربر ناموفق بود');
     }
   };
 
@@ -456,6 +497,11 @@ export function NetworksPage({
                     <div className="flex items-center gap-3 flex-wrap">
                       <Network className="w-4 h-4 text-sky-400 shrink-0" />
                       <h3 className="text-sm font-semibold text-slate-100">{net.name}</h3>
+                      {net.isPersonal && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                          شخصی و خودکار
+                        </span>
+                      )}
                       <span className="text-xs font-mono text-sky-400">{net.dockerName}</span>
                     </div>
 
@@ -511,7 +557,7 @@ export function NetworksPage({
                       تزریق اتصال به پروژه
                     </button>
 
-                    {confirmDeleteId === net.id ? (
+                    {!net.isPersonal && (confirmDeleteId === net.id ? (
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
@@ -537,7 +583,7 @@ export function NetworksPage({
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
-                    )}
+                    ))}
                   </div>
                 </div>
 
@@ -607,6 +653,7 @@ export function NetworksPage({
                               )}
                               <span>کپی آدرس داخلی</span>
                             </button>
+                            {(!net.isPersonal || svc.ownerUserId !== net.ownerUserId) && (
                             <button
                               type="button"
                               onClick={() => handleDetachResource(net.id, 'service', svc.id)}
@@ -615,6 +662,7 @@ export function NetworksPage({
                             >
                               <Unlink className="w-3.5 h-3.5" />
                             </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -666,6 +714,7 @@ export function NetworksPage({
                               )}
                               <span>کپی نشانی داخلی</span>
                             </button>
+                            {(!net.isPersonal || proj.ownerUserId !== net.ownerUserId) && (
                             <button
                               type="button"
                               onClick={() => handleDetachResource(net.id, 'project', proj.id)}
@@ -674,12 +723,62 @@ export function NetworksPage({
                             >
                               <Unlink className="w-3.5 h-3.5" />
                             </button>
+                            )}
                           </div>
                         </div>
                       ))}
                     </>
                   )}
                 </div>
+
+                {/* User-level network sharing (owner/admin can grant access to specific users) */}
+                {(isAdmin || net.ownerUserId === currentUserId) && (
+                  <div className="px-5 py-3 bg-[#0B0F17]/60 border-t border-[#1F2937] space-y-2">
+                    <div className="text-[11px] text-slate-400">
+                      دسترسی کاربران به این شبکه (کاربران دارای دسترسی می‌توانند پروژه یا سرویس خودشان را به این شبکه متصل کنند):
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {(net.grants ?? []).length === 0 && (
+                        <span className="text-[11px] text-slate-500">هنوز به کاربری دسترسی داده نشده است.</span>
+                      )}
+                      {(net.grants ?? []).map((g) => (
+                        <span
+                          key={g.userId}
+                          className="inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded-lg bg-[#111827] border border-[#1F2937] text-slate-300"
+                        >
+                          <span className="font-mono">@{g.username}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeGrant(net.id, g.userId)}
+                            title="حذف دسترسی"
+                            className="text-slate-500 hover:text-red-400 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={grantUsername[net.id] ?? ''}
+                        onChange={(e) =>
+                          setGrantUsername((prev) => ({ ...prev, [net.id]: e.target.value }))
+                        }
+                        placeholder="نام کاربری برای دادن دسترسی (مثلاً ali)"
+                        className="w-full max-w-xs bg-[#111827] border border-[#1F2937] rounded-lg px-3 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={!grantUsername[net.id]?.trim() || grantingNetId === net.id}
+                        onClick={() => handleGrantUser(net.id)}
+                        className="px-3 py-1.5 text-xs font-medium bg-[#1F2937] hover:bg-slate-700 disabled:opacity-40 text-slate-100 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        {grantingNetId === net.id ? 'در حال افزودن...' : 'افزودن دسترسی کاربر'}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Attach Existing Service/Project Bar */}
                 {(availableProjects.length > 0 || availableServices.length > 0) && (

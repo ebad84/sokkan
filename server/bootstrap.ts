@@ -4,7 +4,6 @@ export interface BootstrapOptions {
   dockerNetwork: string;
   panelPort: number;
   basicAuthUser?: string;
-  includeBeszel: boolean;
   configureUfw: boolean;
   panelRepoOrImage: string;
 }
@@ -14,10 +13,15 @@ function shQuote(value: string): string {
 }
 
 export function generateBootstrapScript(opts: BootstrapOptions): string {
-  const safeDomain = opts.panelDomain.trim() || ':80';
-  const safeEmail = opts.caddyEmail.trim() || 'admin@example.com';
-  const safeNet = opts.dockerNetwork.trim() || 'web';
-  const safePort = Number(opts.panelPort) || 3000;
+  const rawDomain = opts.panelDomain.trim();
+  const safeDomain = /^[A-Za-z0-9.-]+(:\d+)?$/.test(rawDomain) ? rawDomain : 'panel.example.com';
+  const rawEmail = opts.caddyEmail.trim();
+  const safeEmail = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(rawEmail)
+    ? rawEmail
+    : 'admin@example.com';
+  const rawNet = opts.dockerNetwork.trim();
+  const safeNet = /^[A-Za-z0-9_.-]+$/.test(rawNet) ? rawNet : 'web';
+  const safePort = Math.max(1024, Math.min(65535, Number(opts.panelPort) || 3000));
   const safeUser = (opts.basicAuthUser || 'admin').replace(/[^a-zA-Z0-9._-]/g, '') || 'admin';
 
   return `#!/usr/bin/env bash
@@ -35,7 +39,6 @@ CADDY_EMAIL="\${CADDY_EMAIL:-${safeEmail}}"
 DOCKER_NET="\${DOCKER_NET:-${safeNet}}"
 PANEL_PORT="\${PANEL_PORT:-${safePort}}"
 BASIC_AUTH_USER="\${BASIC_AUTH_USER:-${safeUser}}"
-INCLUDE_BESZEL="\${INCLUDE_BESZEL:-${opts.includeBeszel ? 'true' : 'false'}}"
 
 GENERATED_PASS="false"
 if [ -z "\${BASIC_AUTH_PASS:-}" ] && [ -t 0 ]; then
@@ -115,10 +118,15 @@ CADDY_CONTAINER_NAME=caddy
 GHCR_MIRROR=\${GHCR_MIRROR_VAL}
 EOF
   chmod 600 "\${INSTALL_DIR}/.env"
+else
+  if ! grep -qE '^SESSION_SECRET=.+' "\${INSTALL_DIR}/.env" || ! grep -qE '^DATA_ENCRYPTION_KEY=.+' "\${INSTALL_DIR}/.env"; then
+    echo "Error: existing .env is missing SESSION_SECRET or DATA_ENCRYPTION_KEY; fix it or move it aside." >&2
+    exit 1
+  fi
 fi
 
 if [ ! -f "\${INSTALL_DIR}/caddy/Caddyfile" ]; then
-  BASIC_AUTH_HASH="\$(printf '%s\\n%s\\n' "\${BASIC_AUTH_PASS}" "\${BASIC_AUTH_PASS}" | sudo docker run --rm -i caddy:2 caddy hash-password)"
+  BASIC_AUTH_HASH="\$(printf '%s\\n%s\\n' "\${BASIC_AUTH_PASS}" "\${BASIC_AUTH_PASS}" | sudo docker run --rm -i caddy:2.11.9 caddy hash-password)"
   {
     printf '{\\n  email %s\\n  admin 127.0.0.1:2019\\n}\\n\\n' "\${CADDY_EMAIL}"
     printf '%s {\\n  encode zstd gzip\\n\\n' "\${PANEL_DOMAIN}"
@@ -138,7 +146,25 @@ fi
 
 echo "[6/6] Building and starting Sokkan stack in \${INSTALL_DIR}..."
 cd "\${INSTALL_DIR}"
+if ! sudo docker run --rm -v "\${INSTALL_DIR}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9 caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+  echo "Error: Caddyfile validation failed!" >&2
+  exit 1
+fi
 sudo docker compose up -d --build --remove-orphans
+HEALTH_OK="false"
+echo "Waiting for Sokkan health check..."
+for i in \$(seq 1 25); do
+  if curl -fsS "http://127.0.0.1:\${PANEL_PORT}/api/health" >/dev/null 2>&1; then
+    HEALTH_OK="true"
+    break
+  fi
+  sleep 2
+done
+if [ "\$HEALTH_OK" != "true" ]; then
+  echo "Error: Sokkan did not become healthy at http://127.0.0.1:\${PANEL_PORT}/api/health" >&2
+  sudo docker compose logs --tail 60 sokkan-panel || true
+  exit 1
+fi
 
 echo "=================================================================="
 echo "Sokkan PaaS setup completed (two-layer authentication enabled)."
@@ -157,37 +183,9 @@ export function generatePanelComposeYaml(opts: BootstrapOptions): string {
   const safeNet = opts.dockerNetwork.trim() || 'web';
   const safePort = Number(opts.panelPort) || 3000;
 
-  const beszelBlock = opts.includeBeszel
-    ? `
-  beszel:
-    image: henrygd/beszel:0.21.2
-    container_name: beszel
-    restart: unless-stopped
-    mem_limit: 200m
-    networks:
-      - ${safeNet}
-    volumes:
-      - beszel_data:/beszel_data
-      - beszel_socket:/beszel_socket
-
-  beszel-agent:
-    image: henrygd/beszel-agent:0.21.2
-    container_name: beszel-agent
-    restart: unless-stopped
-    mem_limit: 100m
-    profiles: ["agent"]
-    network_mode: host
-    volumes:
-      - beszel_socket:/beszel_socket
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    environment:
-      LISTEN: /beszel_socket/beszel.sock
-      KEY: \${BESZEL_KEY:-}`
-    : '';
-
   return `services:
   caddy:
-    image: caddy:2
+    image: caddy:2.11.9
     container_name: caddy
     restart: unless-stopped
     mem_limit: 150m
@@ -217,11 +215,10 @@ export function generatePanelComposeYaml(opts: BootstrapOptions): string {
       - ${safeNet}
     ports:
       - "127.0.0.1:${safePort}:${safePort}"
-${beszelBlock}
 
 volumes:
   caddy_data:
-  caddy_config:${opts.includeBeszel ? '\n  beszel_data:\n  beszel_socket:' : ''}
+  caddy_config:
 
 networks:
   ${safeNet}:
@@ -230,10 +227,10 @@ networks:
 }
 
 export function generatePanelDockerfile(): string {
-  return `FROM docker:cli AS dockercli
+  return `FROM docker:29.10.2-cli AS dockercli
 
 # Bootstrap system CA trust from Node's bundled Mozilla roots before apt uses HTTPS.
-FROM node:22-bookworm-slim AS nodebase
+FROM node:22.22-bookworm-slim AS nodebase
 RUN node -e 'const fs = require("node:fs"); const roots = require("node:tls").rootCertificates; if (!roots.length) throw new Error("Node CA roots are unavailable"); fs.mkdirSync("/etc/ssl/certs", { recursive: true }); fs.writeFileSync("/etc/ssl/certs/ca-certificates.crt", roots.join("\\n") + "\\n");'
 
 FROM nodebase AS builder

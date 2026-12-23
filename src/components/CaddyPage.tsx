@@ -370,7 +370,15 @@ export function CaddyPage() {
                       </td>
                       <td className="py-3 px-4">
                         {r.sourceType === 'service' ? (
-                          <span className="text-xs text-emerald-400">فعال (سرویس آماده)</span>
+                          <span
+                            className={`px-3 py-1 rounded-md text-xs font-medium ${
+                              r.caddyEnabled
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {r.caddyEnabled ? 'فعال (سرویس آماده)' : 'غیرفعال'}
+                          </span>
                         ) : (
                           <button
                             type="button"

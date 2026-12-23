@@ -36,7 +36,7 @@ test('deploy queue runs one job at a time and rejects duplicates', {timeout: 150
     rejectFetch[0](new Error('simulated network failure'));
     await until(() => rejectFetch.length === 2);
     assert.equal((db.prepare('SELECT status FROM deployments WHERE id = ?').get(first.id) as any).status, 'failed');
-    db.prepare("UPDATE projects SET docker_run_args_json = '[\"--privileged\"]' WHERE id = 'p3'").run();
+    db.prepare("UPDATE projects SET build_mode = 'compose' WHERE id = 'p3'").run();
     const third = await triggerDeployment('p3', 'manual', 'admin1');
     assert.equal(third.current_step, 'queued');
     db.prepare("UPDATE users SET is_active = 0 WHERE id = 'admin1'").run();

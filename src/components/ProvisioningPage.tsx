@@ -1,5 +1,5 @@
 import { Check, Copy, Download, HardDriveDownload, Lock, ServerCog, ShieldCheck, Upload } from 'lucide-react';
-import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
+import { useEffect, useState, type ChangeEvent } from 'react';
 import { apiFetch, setAuthToken } from '../api';
 
 interface ProvisioningPageProps {
@@ -7,12 +7,11 @@ interface ProvisioningPageProps {
 }
 
 export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
-  const [panelDomain, setPanelDomain] = useState('panel.ceqom.ir');
-  const [caddyEmail, setCaddyEmail] = useState('admin@ceqom.ir');
+  const [panelDomain, setPanelDomain] = useState('panel.example.com');
+  const [caddyEmail, setCaddyEmail] = useState('admin@example.com');
   const [basicAuthUser, setBasicAuthUser] = useState('admin');
   const [dockerNetwork, setDockerNetwork] = useState('web');
   const [panelPort, setPanelPort] = useState(3000);
-  const [includeBeszel, setIncludeBeszel] = useState(false);
   const [configureUfw, setConfigureUfw] = useState(true);
 
   const [generated, setGenerated] = useState<{
@@ -22,6 +21,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
   } | null>(null);
   const [activeFile, setActiveFile] = useState<'bootstrap' | 'compose' | 'dockerfile'>('bootstrap');
   const [copied, setCopied] = useState(false);
+  const [bundleError, setBundleError] = useState('');
 
   const [backupFeedback, setBackupFeedback] = useState<{
     type: 'ok' | 'err';
@@ -35,33 +35,39 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
 
-  const generateBundle = useCallback(async () => {
-    try {
-      const res = await apiFetch<{
-        bootstrapScript: string;
-        dockerComposeYaml: string;
-        dockerfile: string;
-      }>('/api/provisioning/generate', {
-        method: 'POST',
-        body: JSON.stringify({
-          panelDomain,
-          caddyEmail,
-          basicAuthUser,
-          dockerNetwork,
-          panelPort,
-          includeBeszel,
-          configureUfw,
-        }),
-      });
-      setGenerated(res);
-    } catch {
-      // Ignore transient validation error while typing
-    }
-  }, [panelDomain, caddyEmail, basicAuthUser, dockerNetwork, panelPort, includeBeszel, configureUfw]);
-
   useEffect(() => {
-    void generateBundle();
-  }, [generateBundle]);
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await apiFetch<{
+          bootstrapScript: string;
+          dockerComposeYaml: string;
+          dockerfile: string;
+        }>('/api/provisioning/generate', {
+          method: 'POST',
+          body: JSON.stringify({
+            panelDomain,
+            caddyEmail,
+            basicAuthUser,
+            dockerNetwork,
+            panelPort,
+            configureUfw,
+          }),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        setGenerated(res);
+        setBundleError('');
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setBundleError(err instanceof Error ? err.message : 'خطا در تولید فایل‌های راه‌اندازی');
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [panelDomain, caddyEmail, basicAuthUser, dockerNetwork, panelPort, configureUfw]);
 
   const activeText =
     activeFile === 'bootstrap'
@@ -97,7 +103,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
     setBackupFeedback(null);
     setExporting(true);
     try {
-      const pass = exportPassphrase;
+      const pass = exportPassphrase.trim();
       if (pass.length < 8) {
         throw new Error('برای تهیه فایل پشتیبان امن، رمز عبور حداقل ۸ کاراکتری الزامی است.');
       }
@@ -106,17 +112,14 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
         body: JSON.stringify({ passphrase: pass }),
       });
       const dateStr = new Date().toISOString().slice(0, 10);
-      const suffix = pass ? '-encrypted' : '-full';
       handleDownloadFile(
-        `sokkan-backup-${dateStr}${suffix}.json`,
+        `sokkan-backup-${dateStr}-encrypted.json`,
         JSON.stringify(data, null, 2),
         'application/json',
       );
       setBackupFeedback({
         type: 'ok',
-        text: pass
-          ? 'فایل پشتیبان کامل (شامل کاربران، رمزها، توکن‌ها، متغیرهای محیطی، شبکه‌های خصوصی، سرویس‌ها، Beszel و Caddyfile) با رمزنگاری AES-256-GCM دانلود شد.'
-          : 'فایل پشتیبان کامل JSON (شامل تمام تنظیمات، کاربران، توکن‌ها، متغیرهای محیطی و رمزها) دانلود شد. آن را در جای امن نگهداری کنید.',
+        text: 'فایل پشتیبان کامل (شامل کاربران، رمزها، توکن‌ها، متغیرهای محیطی، شبکه‌های خصوصی، سرویس‌ها و Caddyfile) با رمزنگاری AES-256-GCM دانلود شد.',
       });
     } catch (err) {
       setBackupFeedback({
@@ -147,7 +150,6 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
           services: number;
           projects: number;
           caddySnapshots: number;
-          beszelRestored: boolean;
           caddyfileRestored: boolean;
           servicesRedeployed: number;
         };
@@ -167,7 +169,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
       }
       const r = res.restored;
       const summaryText = r
-        ? `بازیابی کامل (${res.mode === 'replace' ? 'جایگزینی کامل' : 'ادغام'}) انجام شد: ${r.users} کاربر، ${r.privateNetworks} شبکه خصوصی، ${r.services} سرویس آماده، ${r.projects} پروژه (با توکن، وب‌هوک و Env کامل)${r.beszelRestored ? '، تنظیمات و رمز Beszel' : ''}${r.caddyfileRestored ? ' و Caddyfile' : ''} بازگردانی شد${r.servicesRedeployed > 0 ? ` (${r.servicesRedeployed} سرویس روی سرور استارت شد)` : ''}.`
+        ? `بازیابی کامل (${res.mode === 'replace' ? 'جایگزینی کامل' : 'ادغام'}) انجام شد: ${r.users} کاربر، ${r.privateNetworks} شبکه خصوصی، ${r.services} سرویس آماده، ${r.projects} پروژه (با توکن، وب‌هوک و Env کامل)${r.caddyfileRestored ? ' و Caddyfile' : ''} بازگردانی شد${r.servicesRedeployed > 0 ? ` (${r.servicesRedeployed} سرویس روی سرور استارت شد)` : ''}.`
         : `بازیابی انجام شد: ${res.importedCount} پروژه بازیابی شد.`;
       setBackupFeedback({
         type: 'ok',
@@ -194,7 +196,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
           <ServerCog className="w-4 h-4 text-sky-400" />
           <span>معماری پیشنهادی برای ساخت سرور تمیز از صفر</span>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-300 leading-relaxed pt-1">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-300 leading-relaxed pt-1">
           <div className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-4 space-y-1">
             <div className="font-semibold text-red-400">حذف Portainer</div>
             <p className="text-slate-400">
@@ -204,13 +206,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
           <div className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-4 space-y-1">
             <div className="font-semibold text-sky-400">حفظ Caddy + شبکه مشترک</div>
             <p className="text-slate-400">
-              کانتینرها روی شبکه <code className="text-slate-200">{dockerNetwork}</code> اجرا می‌شوند و Caddy تنها با یک Reload بدون قطعی ترافیک SSL را هدایت می‌کند.
-            </p>
-          </div>
-          <div className="bg-[#0B0F17] border border-[#1F2937] rounded-lg p-4 space-y-1">
-            <div className="font-semibold text-emerald-400">نگهداری اختیاری Beszel</div>
-            <p className="text-slate-400">
-              با تیک زدن گزینه Beszel در زیر، هاب و ایجنت بسیار سبک آن هم در Compose سرور قرار می‌گیرد تا نمودارهای بلندمدت داخل داشبورد نمایش داده شوند.
+              کانتینرها روی شبکه اختصاصی مالک خود اجرا می‌شوند و Caddy تنها با یک Reload بدون قطعی ترافیک SSL را هدایت می‌کند.
             </p>
           </div>
         </div>
@@ -282,16 +278,6 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
               />
               پیکربندی خودکار فایروال UFW (22, 80, 443)
             </label>
-
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeBeszel}
-                onChange={(e) => setIncludeBeszel(e.target.checked)}
-                className="accent-sky-500"
-              />
-              شامل سرویس‌های Beszel Hub + Agent
-            </label>
           </div>
         </div>
 
@@ -340,6 +326,9 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
             </div>
           </div>
 
+          {bundleError && (
+            <div className="px-5 py-3 text-xs text-red-400 border-b border-[#1F2937]">{bundleError}</div>
+          )}
           <pre className="p-5 bg-[#0B0F17] text-xs font-mono text-slate-300 overflow-auto max-h-[420px] leading-relaxed">
             {activeText}
           </pre>
@@ -356,7 +345,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
             </h2>
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            این بکاپ نسخه ۲ شامل <strong className="text-slate-200">تمام داده‌ها و کلیدهای امنیتی</strong> است: حساب‌های کاربری و هش رمز عبور، شبکه‌های خصوصی و اتصالات، پروژه‌ها همراه با شناسه ثابت وب‌هوک، توکن‌های گیتهاب، کلیدهای Webhook و تمام متغیرهای <code className="text-slate-200">.env</code>، سرویس‌های آماده و رمز دیتابیس‌ها، تنظیمات و رمز Beszel، و Caddyfile به همراه تاریخچه اسنپ‌شات‌ها. حتی با تغییر کلید رمزنگاری سرور جدید، تمام سکرت‌ها به‌طور خودکار با کلید جدید رمزنگاری و بازیابی می‌شوند.
+            این بکاپ نسخه ۲ شامل <strong className="text-slate-200">تمام داده‌ها و کلیدهای امنیتی</strong> است: حساب‌های کاربری و هش رمز عبور، شبکه‌های خصوصی و اتصالات، پروژه‌ها همراه با شناسه ثابت وب‌هوک، توکن‌های گیتهاب، کلیدهای Webhook و تمام متغیرهای <code className="text-slate-200">.env</code>، سرویس‌های آماده و رمز دیتابیس‌ها، و Caddyfile به همراه تاریخچه اسنپ‌شات‌ها. حتی با تغییر کلید رمزنگاری سرور جدید، تمام سکرت‌ها به‌طور خودکار با کلید جدید رمزنگاری و بازیابی می‌شوند.
           </p>
         </div>
 
@@ -369,7 +358,7 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
             </div>
             <div>
               <label className="block text-slate-300 mb-1">
-                رمز رمزنگاری فایل بکاپ (پیشنهادی برای محافظت از توکن‌ها و رمزها)
+                رمز رمزنگاری فایل بکاپ (الزامی، حداقل ۸ کاراکتر)
               </label>
               <div className="relative">
                 <Lock className="w-3.5 h-3.5 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2" />
@@ -377,23 +366,19 @@ export function ProvisioningPage({ onBackupRestored }: ProvisioningPageProps) {
                   type="password"
                   value={exportPassphrase}
                   onChange={(e) => setExportPassphrase(e.target.value)}
-                  placeholder="حداقل ۶ کاراکتر (یا خالی برای خروجی JSON بدون رمز)"
+                  placeholder="حداقل ۸ کاراکتر"
                   className="w-full bg-[#111827] border border-[#1F2937] rounded-lg pr-9 pl-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-sky-500"
                 />
               </div>
             </div>
             <button
               type="button"
-              disabled={exporting}
+              disabled={exporting || exportPassphrase.trim().length < 8}
               onClick={handleExportBackup}
               className="w-full justify-center px-4 py-2.5 text-xs font-semibold bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 rounded-lg flex items-center gap-1.5 cursor-pointer"
             >
               <HardDriveDownload className="w-4 h-4" />
-              {exporting
-                ? 'در حال آماده‌سازی بکاپ...'
-                : exportPassphrase.trim()
-                  ? 'دانلود بکاپ کامل رمزنگاری‌شده'
-                  : 'دانلود بکاپ کامل JSON'}
+              {exporting ? 'در حال آماده‌سازی بکاپ...' : 'دانلود بکاپ کامل رمزنگاری‌شده'}
             </button>
           </div>
 

@@ -8,10 +8,11 @@ import {
   connectContainerToNetwork,
   ensureDockerNetwork,
   isDockerAvailable,
-  listDockerVolumesByPrefix,
+  listDockerVolumes,
   performContainerAction,
   removeDockerVolume,
 } from './docker.ts';
+import { serviceResourceArgs, serviceVolumeName } from './resourceLimits.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -360,7 +361,7 @@ export function serializeService(row: ServiceRow) {
     ? {}
     : safeJsonParse<Record<string, string>>(decrypted.value, {});
   const { internalHost, connectionUrl } = buildConnectionSummary(row, envMap);
-  const networks = getResourcePrivateNetworks('service', row.id, row.private_network_id).map((n) => ({
+  const networks = getResourcePrivateNetworks('service', row.id, row.private_network_id, row.owner_user_id).map((n) => ({
     id: n.id,
     name: n.name,
     slug: n.slug,
@@ -400,7 +401,7 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
   message: string;
 }> {
   const containerName = `sokkan-${row.slug}`;
-  const privateNets = getResourcePrivateNetworks('service', row.id, row.private_network_id);
+  const privateNets = getResourcePrivateNetworks('service', row.id, row.private_network_id, row.owner_user_id);
   const fallbackNetwork = process.env.DOCKER_NETWORK?.trim() || 'web';
   const primaryNetwork = privateNets[0]?.docker_name || fallbackNetwork;
   const networkLabel =
@@ -484,6 +485,7 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
       fs.unlinkSync(envFilePath);
     }
 
+    const serviceLimits = serviceResourceArgs();
     const runArgs: string[] = [
       'run',
       '-d',
@@ -497,6 +499,7 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
       'unless-stopped',
       '--memory',
       `${Math.max(64, Math.min(16384, Number.isFinite(row.mem_limit_mb) ? row.mem_limit_mb : 256))}m`,
+      ...serviceLimits,
       '--label',
       'sokkan.managed=true',
       '--label',
@@ -508,7 +511,7 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
     ];
 
     for (const vol of volumes) {
-      const safeVolName = `sokkan-svc-${row.slug}-${vol.name}`.replace(/[^a-zA-Z0-9_.-]/g, '-');
+      const safeVolName = serviceVolumeName(row.slug, String(vol.name || ''));
       runArgs.push('-v', `${safeVolName}:${vol.mountPath}`);
     }
 
@@ -521,7 +524,10 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
     await execFileAsync('docker', runArgs, { timeout: 30_000 });
 
     for (const extraNet of privateNets.slice(1)) {
-      await connectContainerToNetwork(containerName, extraNet.docker_name, [row.slug]);
+      const attached = await connectContainerToNetwork(containerName, extraNet.docker_name, [row.slug]);
+      if (!attached) {
+        throw new Error(`اتصال کانتینر ${containerName} به شبکه ${extraNet.docker_name} ناموفق بود.`);
+      }
     }
 
     return {
@@ -540,9 +546,17 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
   }
 }
 
+/** Exact Docker volume names owned by one service (prevents cross-service prefix collisions). */
+export function serviceVolumeNamesForSlug(slug: string, volumesJson: string): string[] {
+  const parsed = safeJsonParse<Array<{ name?: string }>>(volumesJson, []);
+  return parsed
+    .map((v) => serviceVolumeName(slug, String(v?.name || '')))
+    .filter((name, index, all) => name.length > 0 && all.indexOf(name) === index);
+}
+
 export async function removeServiceContainer(
   slug: string,
-  options?: { removeVolumes?: boolean },
+  options?: { removeVolumes?: boolean; volumeNames?: string[] },
 ): Promise<{ volumesKept: string[]; volumesRemoved: string[]; warnings: string[] }> {
   const result = { volumesKept: [] as string[], volumesRemoved: [] as string[], warnings: [] as string[] };
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(slug)) {
@@ -561,8 +575,9 @@ export async function removeServiceContainer(
       result.warnings.push(`حذف کانتینر ${containerName}: ${msg}`);
     }
   });
-  const prefix = `sokkan-svc-${slug}-`;
-  const volumes = await listDockerVolumesByPrefix(prefix);
+  const expectedNames = new Set((options?.volumeNames ?? []).filter((name) => name.length > 0));
+  const allVolumes = await listDockerVolumes();
+  const volumes = allVolumes.filter((name) => expectedNames.has(name));
   if (options?.removeVolumes) {
     for (const vol of volumes) {
       try {

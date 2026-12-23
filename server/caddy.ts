@@ -13,6 +13,8 @@ import {
   type ProjectRow,
   type ServiceRow,
 } from './db.ts';
+import { domainsOverlap } from './domainOverlap.ts';
+export { domainsOverlap };
 import { connectContainerToNetwork, ensureDockerNetwork, isDockerAvailable } from './docker.ts';
 
 const execFileAsync = promisify(execFile);
@@ -162,14 +164,9 @@ export function extractManualCaddyDomains(caddyfileContent: string): string[] {
 export function findManualCaddyDomainConflict(domain: string, caddyfileContent: string): string | null {
   const target = domain.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
   if (!target) return null;
-  const targetHost = target.replace(/:\d+$/, '');
   const manualDomains = extractManualCaddyDomains(caddyfileContent);
   for (const m of manualDomains) {
-    const mHost = m.replace(/:\d+$/, '');
-    if (m === target || mHost === targetHost) {
-      return m;
-    }
-    if (mHost.startsWith('*.') && targetHost.endsWith(mHost.slice(1))) {
+    if (domainsOverlap(m, target)) {
       return m;
     }
   }
@@ -360,7 +357,11 @@ export async function validateCaddyfile(
     }
   }
 
-  return { valid: true, errors: [], validatedBy: 'syntax_checker' };
+  return {
+    valid: false,
+    errors: ['Caddy در دسترس نیست؛ اعتبارسنجی واقعی Caddyfile ممکن نشد. لطفاً اتصال کانتینر Caddy را بررسی کنید.'],
+    validatedBy: 'syntax_checker',
+  };
 }
 
 function writeFileAtomic(filePath: string, content: string): void {
@@ -510,7 +511,7 @@ export async function ensureCaddyNetworkBridge(
 
   for (const p of projects) {
     if (p.caddy_enabled === 1 && p.domain.trim()) {
-      for (const n of getResourcePrivateNetworks('project', p.id, p.private_network_id)) {
+      for (const n of getResourcePrivateNetworks('project', p.id, p.private_network_id, p.owner_user_id)) {
         if (n.internal_only === 0) {
           netNames.add(n.docker_name);
         }
@@ -519,7 +520,7 @@ export async function ensureCaddyNetworkBridge(
   }
   for (const s of services) {
     if (s.caddy_enabled === 1 && s.domain.trim()) {
-      for (const n of getResourcePrivateNetworks('service', s.id, s.private_network_id)) {
+      for (const n of getResourcePrivateNetworks('service', s.id, s.private_network_id, s.owner_user_id)) {
         if (n.internal_only === 0) {
           netNames.add(n.docker_name);
         }
@@ -529,8 +530,25 @@ export async function ensureCaddyNetworkBridge(
 
   for (const netName of netNames) {
     await ensureDockerNetwork(netName);
-    await connectContainerToNetwork(caddyContainer, netName);
+    const attached = await connectContainerToNetwork(caddyContainer, netName);
+    if (!attached) {
+      console.warn(`[caddy] failed to attach ${caddyContainer} to network ${netName}`);
+    }
   }
+}
+
+/** Current Caddyfile, preferring the on-disk file so manual disk edits are never lost. */
+export function readStoredCaddyfile(): string {
+  const diskPath = getCaddyfileDiskPath();
+  if (diskPath && fs.existsSync(diskPath)) {
+    try {
+      const text = fs.readFileSync(diskPath, 'utf8');
+      if (text.trim()) return text;
+    } catch {
+      // Fall back to the database copy.
+    }
+  }
+  return getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
 }
 
 export async function syncProjectsToCaddyfile(note = 'همگام‌سازی خودکار مسیرهای پروژه'): Promise<void> {
@@ -539,7 +557,7 @@ export async function syncProjectsToCaddyfile(note = 'همگام‌سازی خو
   await ensureCaddyNetworkBridge(projects, services).catch((err) => {
     console.warn('[caddy] network bridge warning:', err instanceof Error ? err.message : err);
   });
-  const current = getSetting('caddyfile_content') ?? DEFAULT_CADDYFILE;
+  const current = readStoredCaddyfile();
   const next = mergeManagedRoutesIntoCaddyfile(current, projects, services);
   if (next !== current) {
     await applyCaddyfile(next, note);

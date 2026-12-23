@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { apiFetch, getAuthToken } from '../api';
+import { apiFetch, ApiError, getAuthToken, notifyUnauthorized } from '../api';
 import type { DockerContainer, DockerDiskCategory, HostDiskSnapshot, NavTab } from '../types';
 
 type PruneStepId = 'containers' | 'images' | 'buildCache' | 'workspaces' | 'volumes' | 'refresh';
@@ -208,6 +208,10 @@ export function ContainersPage({ isAdmin, onNavigate }: ContainersPageProps) {
         body: JSON.stringify({ mode }),
       });
 
+      if (res.status === 401) {
+        notifyUnauthorized();
+        throw new ApiError('نشست شما منقضی شده است؛ لطفاً دوباره وارد شوید.', 401);
+      }
       if (!res.ok) {
         const text = await res.text();
         let msg = `خطای سرور (${res.status})`;

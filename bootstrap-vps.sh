@@ -12,7 +12,6 @@
 #        - Caddy        : reverse proxy + automatic HTTPS + Basic Auth
 #        - Sokkan Panel : GitHub CI/CD + One-Click Apps + Docker + Caddy UI
 #                         (/api/webhooks/* bypasses Basic Auth for HMAC)
-#        - Beszel       : optional server & container telemetry (--profile beszel, disabled by default)
 #        - Uptime Kuma  : optional (--profile kuma)
 #   5. CLI: installs global `sokkan` command to /usr/local/bin/sokkan
 #
@@ -26,11 +25,10 @@ TARGET_USER="${SUDO_USER:-$USER}"
 
 DOMAIN="${DOMAIN:-example.com}"
 PANEL_SUBDOMAIN="${PANEL_SUBDOMAIN:-sokkan}"      # -> sokkan.<domain>
-INCLUDE_BESZEL="${INCLUDE_BESZEL:-no}"            # yes | no (disabled by default)
-STATUS_SUBDOMAIN="${STATUS_SUBDOMAIN:-status}"    # -> status.<domain> (Beszel, optional)
 KUMA_SUBDOMAIN="${KUMA_SUBDOMAIN:-kuma}"          # -> kuma.<domain> (optional)
 BASIC_AUTH_USER="${BASIC_AUTH_USER:-admin}"
 CADDY_EMAIL="${CADDY_EMAIL:-}"
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.11.9}"
 
 TIMEZONE="${TIMEZONE:-Asia/Tehran}"
 SWAP_SIZE="${SWAP_SIZE:-2G}"
@@ -62,24 +60,12 @@ if [ -t 0 ]; then
   read -r -p "Caddy Basic Auth username (default: ${BASIC_AUTH_USER}): " IN_USER
   BASIC_AUTH_USER="${IN_USER:-$BASIC_AUTH_USER}"
 
-  read -r -p "Enable Beszel monitoring (optional, disabled by default)? [y/N]: " ANS_BESZEL
-  case "${ANS_BESZEL:-N}" in
-    [yY]|[yY][eE][sS]) INCLUDE_BESZEL="yes" ;;
-    *) INCLUDE_BESZEL="no" ;;
-  esac
-
-  if [ "$INCLUDE_BESZEL" = "yes" ]; then
-    read -r -p "Beszel monitoring subdomain or FQDN (default: ${STATUS_SUBDOMAIN} -> ${STATUS_SUBDOMAIN}.${DOMAIN}): " IN_STATUS_SUB
-    STATUS_SUBDOMAIN="${IN_STATUS_SUB:-$STATUS_SUBDOMAIN}"
-  fi
-
   read -r -p "Enable Uptime Kuma monitoring as well? [y/N]: " ANS_KUMA
   case "${ANS_KUMA:-N}" in
     [yY]|[yY][eE][sS]) INCLUDE_KUMA="yes" ;;
     *) INCLUDE_KUMA="no" ;;
   esac
 else
-  INCLUDE_BESZEL="${INCLUDE_BESZEL:-no}"
   INCLUDE_KUMA="${INCLUDE_KUMA:-no}"
 fi
 
@@ -94,8 +80,34 @@ resolve_fqdn() {
 }
 
 PANEL_FQDN="$(resolve_fqdn "$PANEL_SUBDOMAIN" "$DOMAIN")"
-STATUS_FQDN="$(resolve_fqdn "$STATUS_SUBDOMAIN" "$DOMAIN")"
 KUMA_FQDN="$(resolve_fqdn "$KUMA_SUBDOMAIN" "$DOMAIN")"
+
+# Validate values that are written verbatim into Caddyfile/sshd config.
+is_valid_fqdn() {
+  local value="$1"
+  local label_re='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+  [[ ${#value} -le 253 ]] && [[ "$value" =~ ^${label_re}(\.${label_re})+$ ]]
+}
+if ! is_valid_fqdn "$DOMAIN"; then
+  echo "Error: Invalid DOMAIN='${DOMAIN}'." >&2
+  exit 1
+fi
+if ! is_valid_fqdn "$PANEL_FQDN"; then
+  echo "Error: Invalid panel FQDN='${PANEL_FQDN}'." >&2
+  exit 1
+fi
+if [ "$INCLUDE_KUMA" = "yes" ] && ! is_valid_fqdn "$KUMA_FQDN"; then
+  echo "Error: Invalid Uptime Kuma FQDN='${KUMA_FQDN}'." >&2
+  exit 1
+fi
+if [ -n "$CADDY_EMAIL" ] && ! [[ "$CADDY_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+  echo "Error: Invalid CADDY_EMAIL='${CADDY_EMAIL}'." >&2
+  exit 1
+fi
+if ! [[ "$BASIC_AUTH_USER" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+  echo "Error: Invalid BASIC_AUTH_USER (allowed: letters, digits, . _ -, max 64 chars)." >&2
+  exit 1
+fi
 
 ############################ BASE SYSTEM ############################
 log "1/11 Updating system and installing base packages"
@@ -139,6 +151,9 @@ LoginGraceTime 30
 SSH
 sudo sshd -t
 sudo systemctl restart ssh
+if [ "$ALLOW_PASSWORD_LOGIN" != "no" ]; then
+  warn "SSH password login is ENABLED (ALLOW_PASSWORD_LOGIN=${ALLOW_PASSWORD_LOGIN}). Use SSH keys and set ALLOW_PASSWORD_LOGIN=no when possible."
+fi
 
 log "5/11 Configuring Fail2ban"
 sudo tee /etc/fail2ban/jail.d/sshd.local >/dev/null <<'F2B'
@@ -210,7 +225,11 @@ sudo docker pull hello-world >/dev/null 2>&1 && echo "Docker pull test OK" || wa
 
 ############################ DNS + ACME CHECK ############################
 log "9/11 Checking DNS records and Let's Encrypt reachability"
-for h in "$DOMAIN" "$PANEL_FQDN" "$STATUS_FQDN"; do
+DNS_HOSTS=("$DOMAIN" "$PANEL_FQDN")
+if [ "$INCLUDE_KUMA" = "yes" ]; then
+  DNS_HOSTS+=("$KUMA_FQDN")
+fi
+for h in "${DNS_HOSTS[@]}"; do
   if getent hosts "$h" >/dev/null 2>&1; then
     echo "DNS OK: $h -> $(getent hosts "$h" | awk '{print $1}')"
   else
@@ -221,12 +240,60 @@ printf "Let's Encrypt API: "
 curl -s -o /dev/null -m 10 -w '%{http_code}\n' https://acme-v02.api.letsencrypt.org/directory || echo "FAIL"
 
 ############################ INFRA + SOKKAN ############################
-log "10/11 Generating .env, Caddyfile, enable-agent.sh, and installing 'sokkan' CLI"
+log "10/11 Generating .env, Caddyfile, and installing 'sokkan' CLI"
 cd "$INSTALL_DIR"
 WORKSPACE_GROUP_GID="${WORKSPACE_GROUP_GID:-10001}"
 mkdir -p "${INSTALL_DIR}/data/workspaces" "${INSTALL_DIR}/caddy"
 sudo chgrp "$WORKSPACE_GROUP_GID" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
 sudo chmod 2775 "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
+
+read_env_file_value() {
+  local key="$1" raw=""
+  if [ -f .env ]; then
+    raw="$(grep -E "^${key}=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  fi
+  raw="${raw%$'\r'}"
+  if { [[ "$raw" == \"*\" ]] || [[ "$raw" == \'*\' ]]; } && [ "${#raw}" -ge 2 ]; then
+    raw="${raw:1:${#raw}-2}"
+  fi
+  printf '%s' "$raw"
+}
+
+upsert_env_key() {
+  local key="$1" value="$2" tmp rc=0
+  touch .env
+  tmp="$(mktemp "${INSTALL_DIR}/.env.tmp.XXXXXX")"
+  set +e
+  grep -v "^${key}=" .env > "$tmp"
+  rc=$?
+  set -e
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$tmp"
+    echo "Error: failed to rewrite .env safely." >&2
+    exit 1
+  fi
+  printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" .env
+}
+
+ensure_env_default() {
+  local key="$1" value="$2"
+  if ! grep -q "^${key}=" .env; then
+    upsert_env_key "$key" "$value"
+    echo "[+] Added missing .env key: ${key}"
+  fi
+}
+
+ensure_secret_key() {
+  local key="$1" current generated
+  current="$(read_env_file_value "$key")"
+  if [ -z "$current" ]; then
+    generated="$(openssl rand -hex 32)"
+    upsert_env_key "$key" "$generated"
+    echo "[+] Generated missing ${key} in .env"
+  fi
+}
 
 if [ ! -f "${INSTALL_DIR}/.env" ]; then
   umask 077
@@ -246,20 +313,28 @@ DOCKER_NETWORK=${DOCKER_NET}
 CADDYFILE_PATH=/etc/caddy/Caddyfile
 CADDY_ADMIN_URL=
 CADDY_CONTAINER_NAME=caddy
-BESZEL_KEY=
 GHCR_MIRROR=${GHCR_MIRROR_VAL}
 EOF
   chmod 600 "${INSTALL_DIR}/.env"
   echo "Created .env with secure random keys."
 else
-  grep -q '^DOCKER_NETWORK=' "${INSTALL_DIR}/.env" || echo "DOCKER_NETWORK=${DOCKER_NET}" >> "${INSTALL_DIR}/.env"
-  grep -q '^CADDY_CONTAINER_NAME=' "${INSTALL_DIR}/.env" || echo "CADDY_CONTAINER_NAME=caddy" >> "${INSTALL_DIR}/.env"
-  grep -q '^WORKSPACE_GROUP_GID=' "${INSTALL_DIR}/.env" || echo "WORKSPACE_GROUP_GID=${WORKSPACE_GROUP_GID}" >> "${INSTALL_DIR}/.env"
-  grep -q '^TRUST_PROXY=' "${INSTALL_DIR}/.env" || echo "TRUST_PROXY=loopback,uniquelocal" >> "${INSTALL_DIR}/.env"
-  grep -q '^ALLOW_CROSS_SITE_IFRAME=' "${INSTALL_DIR}/.env" || echo "ALLOW_CROSS_SITE_IFRAME=false" >> "${INSTALL_DIR}/.env"
-  grep -q '^BESZEL_KEY=' "${INSTALL_DIR}/.env" || echo "BESZEL_KEY=" >> "${INSTALL_DIR}/.env"
-  grep -q '^GHCR_MIRROR=' "${INSTALL_DIR}/.env" || echo "GHCR_MIRROR=${GHCR_MIRROR_VAL}" >> "${INSTALL_DIR}/.env"
-  echo "Existing .env preserved."
+  echo "Existing .env preserved; checking required keys..."
+  ensure_env_default "PORT" "${PANEL_PORT}"
+  ensure_env_default "DATA_DIR" "/app/data"
+  ensure_env_default "WORKSPACES_DIR" "/app/data/workspaces"
+  ensure_env_default "DOCKER_NETWORK" "${DOCKER_NET}"
+  ensure_env_default "CADDY_CONTAINER_NAME" "caddy"
+  ensure_env_default "WORKSPACE_GROUP_GID" "${WORKSPACE_GROUP_GID}"
+  ensure_env_default "TRUST_PROXY" "loopback,uniquelocal"
+  ensure_env_default "ALLOW_CROSS_SITE_IFRAME" "false"
+  ensure_env_default "GHCR_MIRROR" "${GHCR_MIRROR_VAL}"
+  ensure_secret_key "SESSION_SECRET"
+  ensure_secret_key "DATA_ENCRYPTION_KEY"
+  chmod 600 "${INSTALL_DIR}/.env"
+fi
+if [ "$(read_env_file_value SESSION_SECRET)" = "$(read_env_file_value DATA_ENCRYPTION_KEY)" ]; then
+  echo "Error: SESSION_SECRET and DATA_ENCRYPTION_KEY must be different." >&2
+  exit 1
 fi
 
 GENERATED_PASS="no"
@@ -281,7 +356,7 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
   fi
 
   echo "Generating bcrypt hash via caddy:2..."
-  BASIC_AUTH_HASH="$(printf '%s\n%s\n' "$BASIC_AUTH_PASS" "$BASIC_AUTH_PASS" | sudo docker run --rm -i caddy:2 caddy hash-password)"
+  BASIC_AUTH_HASH="$(printf '%s\n%s\n' "$BASIC_AUTH_PASS" "$BASIC_AUTH_PASS" | sudo docker run --rm -i "${CADDY_IMAGE}" caddy hash-password)"
 
   {
     printf '{\n'
@@ -309,13 +384,6 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
     printf '  }\n'
     printf '}\n\n'
 
-    if [ "$INCLUDE_BESZEL" = "yes" ]; then
-      printf '%s {\n' "$STATUS_FQDN"
-      printf '  # Beszel uses PocketBase Authorization header internally; rely on Beszel built-in login\n'
-      printf '  reverse_proxy beszel:8090\n'
-      printf '}\n\n'
-    fi
-
     if [ "$INCLUDE_KUMA" = "yes" ]; then
       printf '%s {\n' "$KUMA_FQDN"
       printf '  basic_auth {\n'
@@ -333,39 +401,6 @@ if [ ! -f "${INSTALL_DIR}/caddy/Caddyfile" ]; then
 else
   echo "Existing caddy/Caddyfile preserved."
 fi
-
-# Beszel agent activation helper
-cat > "${INSTALL_DIR}/enable-agent.sh" <<'HELPER'
-#!/usr/bin/env bash
-# Usage: ./enable-agent.sh  (or: sokkan enable-agent)
-# Paste the Public Key shown in Beszel (Add System) to start beszel-agent.
-set -euo pipefail
-cd "$(dirname "$0")"
-read -rp "Paste the Beszel public key (ssh-ed25519 ...): " KEY
-[ -n "$KEY" ] || { echo "Error: Empty key."; exit 1; }
-EXISTING_PROFILES="$(grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
-NEW_PROFILES="$EXISTING_PROFILES"
-for p in beszel agent; do
-  case ",$NEW_PROFILES," in
-    *",$p,"*) ;;
-    *) NEW_PROFILES="${NEW_PROFILES:+${NEW_PROFILES},}$p" ;;
-  esac
-done
-umask 077
-case "$KEY" in
-  *$'\n'*|*$'\r'*|*'"'*|*'\\'*) echo "Error: Invalid characters in Beszel public key."; exit 1 ;;
-esac
-grep -v '^BESZEL_KEY=' .env | grep -v '^COMPOSE_PROFILES=' > .env.tmp || true
-mv .env.tmp .env
-printf 'BESZEL_KEY="%s"\nCOMPOSE_PROFILES=%s\n' "$KEY" "$NEW_PROFILES" >> .env
-chmod 600 .env
-sudo docker compose up -d
-sleep 3
-sudo docker logs beszel-agent --tail 15
-echo
-echo "Now go to Beszel and click Add System (host: /beszel_socket/beszel.sock)."
-HELPER
-chmod +x "${INSTALL_DIR}/enable-agent.sh"
 
 # Install global 'sokkan' CLI command
 if [ -f "${INSTALL_DIR}/bin/sokkan" ]; then
@@ -388,33 +423,75 @@ fi
 
 log "11/11 Validating Caddyfile and starting stack (Caddy + Sokkan)"
 sudo docker compose config -q && echo "docker-compose.yml OK"
-sudo docker run --rm -v "${INSTALL_DIR}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 \
-  caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 && echo "Caddyfile OK" || warn "Caddyfile validation failed!"
+if ! sudo docker run --rm -v "${INSTALL_DIR}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" "${CADDY_IMAGE}" \
+  caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+  warn "Caddyfile validation failed!"
+  exit 1
+fi
+echo "Caddyfile OK"
+
+remove_env_key() {
+  local key="$1" tmp rc=0
+  tmp="$(mktemp "${INSTALL_DIR}/.env.tmp.XXXXXX")"
+  set +e
+  grep -v "^${key}=" .env > "$tmp"
+  rc=$?
+  set -e
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$tmp"
+    echo "Error: failed to rewrite .env safely." >&2
+    exit 1
+  fi
+  chmod 600 "$tmp"
+  mv "$tmp" .env
+}
 
 PROFILE_ARGS=()
 ACTIVE_PROFILES=""
-if [ "$INCLUDE_BESZEL" = "yes" ]; then
-  PROFILE_ARGS+=(--profile beszel)
-  ACTIVE_PROFILES="${ACTIVE_PROFILES:+${ACTIVE_PROFILES},}beszel"
-fi
 if [ "$INCLUDE_KUMA" = "yes" ]; then
   PROFILE_ARGS+=(--profile kuma)
-  ACTIVE_PROFILES="${ACTIVE_PROFILES:+${ACTIVE_PROFILES},}kuma"
+  ACTIVE_PROFILES="kuma"
 fi
-if [ -n "$ACTIVE_PROFILES" ] && ! grep -q '^COMPOSE_PROFILES=' "${INSTALL_DIR}/.env"; then
-  echo "COMPOSE_PROFILES=${ACTIVE_PROFILES}" >> "${INSTALL_DIR}/.env"
+EXISTING_PROFILES="$(read_env_file_value COMPOSE_PROFILES)"
+CLEAN_PROFILES=""
+IFS=',' read -ra PROFILE_PARTS <<< "$EXISTING_PROFILES"
+for p in "${PROFILE_PARTS[@]}"; do
+  p="${p// /}"
+  case "$p" in
+    ""|beszel|agent|kuma) ;;
+    *) CLEAN_PROFILES="${CLEAN_PROFILES:+${CLEAN_PROFILES},}$p" ;;
+  esac
+done
+MERGED_PROFILES="${CLEAN_PROFILES}"
+if [ -n "$ACTIVE_PROFILES" ]; then
+  MERGED_PROFILES="${MERGED_PROFILES:+${MERGED_PROFILES},}${ACTIVE_PROFILES}"
+fi
+if [ -n "$MERGED_PROFILES" ]; then
+  if [ "$MERGED_PROFILES" != "$EXISTING_PROFILES" ]; then
+    upsert_env_key "COMPOSE_PROFILES" "$MERGED_PROFILES"
+  fi
+elif grep -q '^COMPOSE_PROFILES=' .env; then
+  remove_env_key "COMPOSE_PROFILES"
 fi
 
 sudo docker compose "${PROFILE_ARGS[@]}" up -d --build --remove-orphans
 
+HEALTH_OK="no"
 echo "Waiting for Sokkan health check..."
 for i in $(seq 1 25); do
   if curl -fsS "http://127.0.0.1:${PANEL_PORT}/api/health" >/dev/null 2>&1; then
     echo "Sokkan is UP and healthy!"
+    HEALTH_OK="yes"
     break
   fi
   sleep 2
 done
+if [ "$HEALTH_OK" != "yes" ]; then
+  warn "Sokkan did not become healthy at http://127.0.0.1:${PANEL_PORT}/api/health"
+  sudo docker compose ps || true
+  sudo docker compose logs --tail 80 sokkan-panel || true
+  exit 1
+fi
 
 sudo docker compose ps
 
@@ -427,10 +504,7 @@ NEXT STEPS
       - Layer 1 (Caddy Basic Auth): user=${BASIC_AUTH_USER} $([ "$GENERATED_PASS" = "yes" ] && echo "pass=${BASIC_AUTH_PASS}" || echo "(your chosen password)")
       - Layer 2 (Admin Login): set your Sokkan admin password on first visit.
       - Note: /api/webhooks/* bypasses Basic Auth so GitHub Webhooks work cleanly.
- 3. Beszel Monitoring (optional):
-      $(if [ "$INCLUDE_BESZEL" = "yes" ]; then echo "Enabled at https://${STATUS_FQDN} (run 'sokkan enable-agent' after adding system)"; else echo "Disabled by default to save RAM. Enable anytime with: sokkan enable-beszel"; fi)
- 4. Useful CLI commands:
+ 3. Useful CLI commands:
       sokkan status          sokkan logs          sokkan update
-      sokkan enable-beszel   sokkan disable-beszel sokkan enable-agent
       sokkan reload-caddy    sokkan prune         sokkan doctor
 EOM

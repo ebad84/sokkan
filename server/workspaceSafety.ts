@@ -6,8 +6,6 @@ export const RESERVED_SLUGS = new Set([
   'sokkan-panel',
   'sokkan',
   'caddy',
-  'beszel',
-  'beszel-agent',
   'kuma',
 ]);
 

@@ -53,8 +53,17 @@ db.exec(`
     description TEXT NOT NULL DEFAULT '',
     subnet TEXT NOT NULL DEFAULT '',
     internal_only INTEGER NOT NULL DEFAULT 0,
+    is_personal INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS network_grants (
+    network_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (network_id, user_id),
+    FOREIGN KEY (network_id) REFERENCES private_networks(id) ON DELETE CASCADE
   );
 
   CREATE TABLE IF NOT EXISTS network_attachments (
@@ -187,13 +196,18 @@ db.exec(`
   );
 `);
 
-function ensureColumn(tableName: 'projects' | 'services' | 'deployments', columnName: string, columnSql: string): void {
+function ensureColumn(
+  tableName: 'projects' | 'services' | 'deployments' | 'private_networks',
+  columnName: string,
+  columnSql: string,
+): void {
   const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === columnName)) {
     db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnSql}`);
   }
 }
 
+ensureColumn('private_networks', 'is_personal', 'is_personal INTEGER NOT NULL DEFAULT 0');
 ensureColumn('projects', 'owner_user_id', "owner_user_id TEXT NOT NULL DEFAULT 'usr_admin'");
 ensureColumn('projects', 'private_network_id', 'private_network_id TEXT');
 ensureColumn('projects', 'node_build_command', "node_build_command TEXT NOT NULL DEFAULT ''");
@@ -328,6 +342,7 @@ export interface PrivateNetworkRow {
   description: string;
   subnet: string;
   internal_only: number;
+  is_personal: number;
   created_at: string;
   updated_at: string;
 }
@@ -443,10 +458,62 @@ export interface ServiceRow {
   updated_at: string;
 }
 
+function hashPersonalNetwork(ownerUserId: string): string {
+  return crypto.createHash('sha256').update(ownerUserId).digest('hex').slice(0, 12);
+}
+
+/** Deterministic per-owner network identity (slug/docker name never exceed limits). */
+export function personalNetworkIdentity(ownerUserId: string): { slug: string; dockerName: string } {
+  const hash = hashPersonalNetwork(ownerUserId);
+  return { slug: `owner-${hash}`, dockerName: `sokkan-owner-${hash}` };
+}
+
+/** Get (or lazily create) the private personal network row that every resource of an owner joins. */
+export function ensurePersonalNetwork(ownerUserId: string): PrivateNetworkRow {
+  const existing = db
+    .prepare('SELECT * FROM private_networks WHERE owner_user_id = ? AND is_personal = 1 LIMIT 1')
+    .get(ownerUserId) as PrivateNetworkRow | undefined;
+  if (existing) return existing;
+
+  const { slug, dockerName } = personalNetworkIdentity(ownerUserId);
+  const now = new Date().toISOString();
+  const id = `net_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    db.prepare(
+      `INSERT INTO private_networks (
+        id, name, slug, docker_name, owner_user_id, description, subnet, internal_only, is_personal, created_at, updated_at
+      ) VALUES (?, 'شبکه شخصی', ?, ?, ?, '', '', 0, 1, ?, ?)`,
+    ).run(id, slug, dockerName, ownerUserId, now, now);
+  } catch {
+    // Another concurrent request or a legacy user-created network may hold the deterministic slug.
+  }
+  const created = db
+    .prepare('SELECT * FROM private_networks WHERE owner_user_id = ? AND is_personal = 1 LIMIT 1')
+    .get(ownerUserId) as PrivateNetworkRow | undefined;
+  if (created) return created;
+  const legacy = db
+    .prepare('SELECT * FROM private_networks WHERE slug = ? OR docker_name = ? LIMIT 1')
+    .get(slug, dockerName) as PrivateNetworkRow | undefined;
+  if (legacy) {
+    db.prepare('UPDATE private_networks SET is_personal = 1 WHERE id = ?').run(legacy.id);
+    return { ...legacy, is_personal: 1 };
+  }
+  throw new Error('Failed to initialize personal network.');
+}
+
+export function isNetworkGrantedToUser(networkId: string, userId: string): boolean {
+  return Boolean(
+    db
+      .prepare('SELECT 1 FROM network_grants WHERE network_id = ? AND user_id = ?')
+      .get(networkId, userId),
+  );
+}
+
 export function getResourcePrivateNetworks(
   resourceType: 'project' | 'service',
   resourceId: string,
   primaryNetworkId?: string | null,
+  ownerUserId?: string | null,
 ): PrivateNetworkRow[] {
   const attached = db
     .prepare(
@@ -457,20 +524,27 @@ export function getResourcePrivateNetworks(
     )
     .all(resourceType, resourceId) as PrivateNetworkRow[];
 
-  if (!primaryNetworkId) {
-    return attached;
+  let result = attached;
+  if (primaryNetworkId) {
+    const primary = db
+      .prepare('SELECT * FROM private_networks WHERE id = ?')
+      .get(primaryNetworkId) as PrivateNetworkRow | undefined;
+    if (primary) {
+      const rest = attached.filter((n) => n.id !== primary.id);
+      result = [primary, ...rest];
+    }
   }
-
-  const primary = db
-    .prepare('SELECT * FROM private_networks WHERE id = ?')
-    .get(primaryNetworkId) as PrivateNetworkRow | undefined;
-
-  if (!primary) {
-    return attached;
+  if (ownerUserId) {
+    try {
+      const personal = ensurePersonalNetwork(ownerUserId);
+      if (!result.some((n) => n.id === personal.id)) {
+        result = [...result, personal];
+      }
+    } catch {
+      // Keep explicit networks usable even if personal network setup fails.
+    }
   }
-
-  const rest = attached.filter((n) => n.id !== primary.id);
-  return [primary, ...rest];
+  return result;
 }
 
 export function syncPrimaryNetworkAttachment(
@@ -527,6 +601,13 @@ export function pruneOldRecords(): void {
 }
 
 syncLegacyAdminUser();
+for (const user of db.prepare('SELECT id FROM users').all() as Array<{ id: string }>) {
+  try {
+    ensurePersonalNetwork(user.id);
+  } catch {
+    // Non-fatal; personal networks are also created lazily on use.
+  }
+}
 pruneOldRecords();
 recoverStaleBuilds();
 

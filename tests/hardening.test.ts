@@ -35,7 +35,7 @@ test('reserved slugs block panel and system containers', () => {
   assert.equal(isReservedSlug('panel'), true);
   assert.equal(isReservedSlug('sokkan-panel'), true);
   assert.equal(isReservedSlug('caddy'), true);
-  assert.equal(isReservedSlug('beszel'), true);
+  assert.equal(isReservedSlug('kuma'), true);
   assert.equal(isReservedSlug('my-blog'), false);
 });
 

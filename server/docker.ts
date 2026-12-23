@@ -507,7 +507,18 @@ export async function connectContainerToNetwork(
       },
       6000,
     );
-    return res.status < 400 || res.status === 403 || res.status === 409;
+    if (res.status >= 200 && res.status < 300) {
+      return true;
+    }
+    if (res.status === 403 || res.status === 409) {
+      // Docker returns 403 when the endpoint already exists; verify actual membership instead of trusting it.
+      const after = await inspectDockerNetwork(networkName);
+      return Boolean(
+        after &&
+          after.containers.some((c) => c.name === containerNameOrId || c.id === containerNameOrId),
+      );
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1042,8 +1053,7 @@ export async function getDockerDiskUsage(options?: { bypassCache?: boolean }): P
   }
 }
 
-export async function listDockerVolumesByPrefix(prefix: string): Promise<string[]> {
-  if (!prefix || !/^[a-zA-Z0-9_.-]+$/.test(prefix)) return [];
+export async function listDockerVolumes(): Promise<string[]> {
   try {
     const res = await dockerRequest<{ Volumes?: Array<{ Name?: string }> | null }>(
       'GET',
@@ -1052,10 +1062,10 @@ export async function listDockerVolumesByPrefix(prefix: string): Promise<string[
       8000,
     );
     if (res.status >= 200 && res.status < 300 && res.data && Array.isArray(res.data.Volumes)) {
-      return res.data.Volumes.map((v) => String(v.Name || '')).filter((name) => name.startsWith(prefix));
+      return res.data.Volumes.map((v) => String(v.Name || '')).filter(Boolean);
     }
   } catch (err) {
-    console.warn('[docker] listDockerVolumesByPrefix failed:', err instanceof Error ? err.message : err);
+    console.warn('[docker] listDockerVolumes failed:', err instanceof Error ? err.message : err);
   }
   return [];
 }
@@ -1188,14 +1198,23 @@ export async function teardownProjectDockerStack(options: {
   const wsDir = options.workspaceDir ? path.resolve(options.workspaceDir) : null;
   const resolvedFiles: string[] = [];
   if (wsDir && fs.existsSync(wsDir)) {
+    const realWsDir = fs.realpathSync(wsDir);
     const seen = new Set<string>();
     for (const candidate of options.composeFileCandidates ?? []) {
       const clean = (candidate || '').trim();
       if (!clean || seen.has(clean)) continue;
       seen.add(clean);
       const abs = path.resolve(wsDir, clean);
-      if (abs.startsWith(wsDir + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        resolvedFiles.push(abs);
+      if (!abs.startsWith(wsDir + path.sep) || !fs.existsSync(abs)) continue;
+      try {
+        const stat = fs.lstatSync(abs);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        const realAbs = fs.realpathSync(abs);
+        if (realAbs.startsWith(realWsDir + path.sep)) {
+          resolvedFiles.push(realAbs);
+        }
+      } catch {
+        // Ignore unreadable or disappearing compose candidates.
       }
     }
   }

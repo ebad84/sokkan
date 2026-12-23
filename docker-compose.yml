@@ -1,6 +1,6 @@
 services:
   caddy:
-    image: caddy:2
+    image: caddy:2.11.9
     container_name: caddy
     restart: unless-stopped
     mem_limit: 150m
@@ -32,35 +32,9 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
 
-  # Beszel Hub is disabled by default; enable anytime with: sokkan enable-beszel
-  beszel:
-    image: henrygd/beszel:0.21.2
-    container_name: beszel
-    restart: unless-stopped
-    mem_limit: 200m
-    profiles: ["beszel"]
-    volumes:
-      - beszel_data:/beszel_data
-      - beszel_socket:/beszel_socket
-    networks: [web]
-
-  # Agent starts once enabled via: sokkan enable-agent
-  beszel-agent:
-    image: henrygd/beszel-agent:0.21.2
-    container_name: beszel-agent
-    restart: unless-stopped
-    mem_limit: 100m
-    profiles: ["agent"]
-    network_mode: host
-    volumes:
-      - beszel_socket:/beszel_socket
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    environment:
-      LISTEN: /beszel_socket/beszel.sock
-      KEY: ${BESZEL_KEY:-}
-
+  # Uptime Kuma is optional; enable with COMPOSE_PROFILES=kuma
   kuma:
-    image: louislam/uptime-kuma:2
+    image: louislam/uptime-kuma:2.5.13
     container_name: kuma
     restart: unless-stopped
     mem_limit: 250m
@@ -72,8 +46,6 @@ services:
 volumes:
   caddy_data:
   caddy_config:
-  beszel_data:
-  beszel_socket:
   kuma_data:
 
 networks:

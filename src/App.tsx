@@ -27,7 +27,6 @@ import { TemplatesPage } from './components/TemplatesPage';
 import { UsersPage } from './components/UsersPage';
 import type {
   AuthStatus,
-  BeszelConfig,
   Deployment,
   NavTab,
   PrivateNetwork,
@@ -60,7 +59,7 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [networks, setNetworks] = useState<PrivateNetwork[]>([]);
-  const [beszelConfig, setBeszelConfig] = useState<BeszelConfig | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
   const [loadingData, setLoadingData] = useState(false);
 
   const [addProjectTrigger, setAddProjectTrigger] = useState(0);
@@ -94,39 +93,42 @@ export default function App() {
   const loadDashboardData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const beszelPromise = isAdmin
-        ? apiFetch<{ config: BeszelConfig }>('/api/integrations/beszel').catch(() => ({
-            config: null,
-          }))
-        : Promise.resolve({ config: null as BeszelConfig | null });
-
-      const [sys, projs, deps, nets, beszel] = await Promise.all([
+      const results = await Promise.allSettled([
         apiFetch<SystemStatus>('/api/system/status'),
         apiFetch<Project[]>('/api/projects'),
         apiFetch<Deployment[]>('/api/deployments'),
         apiFetch<PrivateNetwork[]>('/api/networks'),
-        beszelPromise,
       ]);
-      setSystemStatus(sys);
-      setProjects(projs);
-      setDeployments(deps);
-      setNetworks(nets);
-      setBeszelConfig(beszel.config);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      let unauthorized = false;
+      const apply = <T,>(result: PromiseSettledResult<T>, setter: (value: T) => void) => {
+        if (result.status === 'fulfilled') {
+          setter(result.value);
+        } else if (result.reason instanceof ApiError && result.reason.status === 401) {
+          unauthorized = true;
+        }
+      };
+      apply(results[0], setSystemStatus);
+      apply(results[1], setProjects);
+      apply(results[2], setDeployments);
+      apply(results[3], setNetworks);
+      if (unauthorized) {
         setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));
+        setDataError(null);
+      } else if (results.some((result) => result.status === 'rejected')) {
+        setDataError('???? ?? ??????? ??????? ?????? ???? ????? ?????? ???? ????.');
+      } else {
+        setDataError(null);
       }
     } finally {
       setLoadingData(false);
     }
-  }, [isAdmin]);
+  }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setProjects([]);
       setDeployments([]);
       setNetworks([]);
-      setBeszelConfig(null);
       setSystemStatus(null);
       setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : null));
     });
@@ -193,7 +195,6 @@ export default function App() {
     setProjects([]);
     setDeployments([]);
     setNetworks([]);
-    setBeszelConfig(null);
     setSystemStatus(null);
     setShowPwdModal(false);
     setActiveTab('overview');
@@ -216,7 +217,6 @@ export default function App() {
       setProjects([]);
       setDeployments([]);
       setNetworks([]);
-      setBeszelConfig(null);
       setSystemStatus(null);
       setAuthToken(null);
       setActiveTab('overview');
@@ -469,19 +469,22 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+          {dataError && (
+            <div className="mb-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-4 py-3">
+              {dataError}
+            </div>
+          )}
           {activeTab === 'overview' && (
             <OverviewPage
               status={systemStatus}
               loading={loadingData}
               projects={projects}
               deployments={deployments}
-              beszelConfig={beszelConfig}
               isAdmin={isAdmin}
               networksCount={systemStatus?.counts?.networks ?? networks.length}
               onRefresh={loadDashboardData}
               onNavigate={setActiveTab}
               onInspectDeployment={setInspectDeploymentId}
-              onBeszelSaved={loadDashboardData}
             />
           )}
 
@@ -489,6 +492,7 @@ export default function App() {
             <NetworksPage
               projects={projects}
               isAdmin={isAdmin}
+              currentUserId={authStatus?.user?.id}
               onNetworksChanged={loadDashboardData}
               onNavigate={setActiveTab}
               onInspectDeployment={setInspectDeploymentId}
