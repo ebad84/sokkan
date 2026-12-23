@@ -395,7 +395,7 @@ export function serializeService(row: ServiceRow) {
 }
 
 export async function deployServiceInstance(row: ServiceRow): Promise<{
-  executionMode: 'vps' | 'sandbox';
+  executionMode: 'vps' | 'unavailable';
   status: 'running' | 'error';
   message: string;
 }> {
@@ -435,7 +435,7 @@ export async function deployServiceInstance(row: ServiceRow): Promise<{
   const dockerUp = await isDockerAvailable();
   if (!dockerUp) {
     return {
-      executionMode: 'sandbox',
+      executionMode: 'unavailable',
       status: 'error',
       message: `داکر در دسترس نیست — سرویس ${containerName} راه‌اندازی نشد.`,
     };

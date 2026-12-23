@@ -14,7 +14,7 @@ import { createComposeIngressOverride } from '../server/composeIngress.ts';
 import { formatEnvValue, parseEnvText } from '../src/lib/envFile.ts';
 import { parseGitHubRepoUrl, extractComposeInfo } from '../server/github.ts';
 import { compareSemver } from '../server/updater.ts';
-import { buildSafeChildEnv } from '../server/safeEnv.ts';
+import { buildSafeChildEnv, resolveTrustProxySetting } from '../server/safeEnv.ts';
 
 test('workspaceGroup resolves valid GID and produces --group-add args', () => {
   const prev = process.env.WORKSPACE_GROUP_GID;
@@ -164,4 +164,17 @@ test('rewriteComposeGhcrImagesYaml rewrites only services[*].image', async () =>
     delete process.env.DATA_DIR;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('resolveTrustProxySetting defaults to loopback+uniquelocal and parses lists', () => {
+  assert.deepEqual(resolveTrustProxySetting(undefined), ['loopback', 'uniquelocal']);
+  assert.deepEqual(resolveTrustProxySetting(''), ['loopback', 'uniquelocal']);
+  assert.deepEqual(resolveTrustProxySetting(' , '), ['loopback', 'uniquelocal']);
+  assert.deepEqual(resolveTrustProxySetting('loopback, uniquelocal'), ['loopback', 'uniquelocal']);
+  assert.equal(resolveTrustProxySetting('loopback'), 'loopback');
+  assert.equal(resolveTrustProxySetting('loopback, '), 'loopback');
+  assert.equal(resolveTrustProxySetting('1'), 1);
+  assert.equal(resolveTrustProxySetting('0'), 0);
+  assert.equal(resolveTrustProxySetting('true'), true);
+  assert.equal(resolveTrustProxySetting('false'), false);
 });

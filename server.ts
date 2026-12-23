@@ -1,4 +1,5 @@
 import { validateNodeBuildCommand } from './server/nodeBuild.ts';
+import { resolveTrustProxySetting } from './server/safeEnv.ts';
 import { validateContainerCommand } from './server/containerCommand.ts';
 import 'dotenv/config';
 import { DEPLOYMENT_TIMEOUT_KEY, getDeploymentTimeoutMinutes, isValidDeploymentTimeout } from './server/deploymentTimeout.ts';
@@ -146,15 +147,6 @@ interface AuthenticatedRequest extends Request {
 }
 
 const app = express();
-function resolveTrustProxySetting(): boolean | number | string {
-  const raw = process.env.TRUST_PROXY?.trim();
-  if (!raw) return 'loopback';
-  if (raw === 'true') return true;
-  if (raw === 'false') return false;
-  const asNum = Number(raw);
-  if (Number.isInteger(asNum) && asNum >= 0) return asNum;
-  return raw;
-}
 app.set('trust proxy', resolveTrustProxySetting());
 const PORT = Number(process.env.PORT || 3000);
 const ALLOW_CROSS_SITE_IFRAME = process.env.ALLOW_CROSS_SITE_IFRAME === 'true';
@@ -3340,7 +3332,7 @@ app.patch('/api/services/:id/env', requireAuth, async (req: AuthenticatedRequest
     );
 
     let updatedRow = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow;
-    let executionMode: 'vps' | 'sandbox' | undefined;
+    let executionMode: 'vps' | 'unavailable' | undefined;
     if (body.redeploy === true) {
       const deployResult = await deployServiceInstance(updatedRow);
       executionMode = deployResult.executionMode;

@@ -110,7 +110,12 @@ run_migrate_env() {
   }
 
   ensure_env_key "WORKSPACE_GROUP_GID" "$wg_gid"
-  ensure_env_key "TRUST_PROXY" "loopback"
+  ensure_env_key "TRUST_PROXY" "loopback,uniquelocal"
+  local current_trust_proxy
+  current_trust_proxy="$(read_env_val TRUST_PROXY "")"
+  if [ "$current_trust_proxy" = "loopback" ]; then
+    echo "[!] Warning: TRUST_PROXY is set to 'loopback'. When Caddy runs in a separate Docker container, Express ignores X-Forwarded-For from Docker bridge IPs (172.x) and rate limits share Caddy's IP. Consider updating .env to TRUST_PROXY=loopback,uniquelocal and restarting sokkan-panel." >&2
+  fi
   ensure_env_key "ALLOW_CROSS_SITE_IFRAME" "false"
   ensure_env_key "DOCKER_NETWORK" "$net_name"
   ensure_env_key "CADDY_CONTAINER_NAME" "$caddy_name"
@@ -174,7 +179,7 @@ Commands:
   restart [service]              Restart a service or the entire stack
   reload-caddy                   Validate and live-reload Caddyfile inside Caddy container
   prune                          Safely prune dangling Docker images and build cache
-  hash-password                  Generate bcrypt password hash for Caddy basic_auth (via stdin)
+  hash-password                  Generate bcrypt password hash for Caddy basic_auth (interactive/stdin only)
   enable-beszel                  Enable and start optional Beszel monitoring hub
   disable-beszel                 Stop and disable Beszel hub & agent (keeps data volume)
   enable-agent                   Configure and start the Beszel monitoring agent
@@ -361,8 +366,9 @@ case "$CMD" in
 
   hash-password)
     if [ "$#" -gt 0 ]; then
-      echo "Warning: Passing password as CLI argument exposes it in process lists; reading from prompt/stdin is recommended." >&2
-      PASS="$1"
+      echo "Error: Passing password as a CLI argument is not allowed (it exposes the password in shell history and process lists)." >&2
+      echo "Usage: sokkan hash-password (interactive prompt) or printf '%s\n' '<password>' | sokkan hash-password" >&2
+      exit 1
     elif [ -t 0 ]; then
       read -rsp "Enter password to hash: " PASS
       echo ""

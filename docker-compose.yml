@@ -34,7 +34,7 @@ services:
 
   # Beszel Hub is disabled by default; enable anytime with: sokkan enable-beszel
   beszel:
-    image: henrygd/beszel:latest
+    image: henrygd/beszel:0.21.2
     container_name: beszel
     restart: unless-stopped
     mem_limit: 200m
@@ -46,7 +46,7 @@ services:
 
   # Agent starts once enabled via: sokkan enable-agent
   beszel-agent:
-    image: henrygd/beszel-agent:latest
+    image: henrygd/beszel-agent:0.21.2
     container_name: beszel-agent
     restart: unless-stopped
     mem_limit: 100m

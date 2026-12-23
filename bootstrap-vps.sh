@@ -240,7 +240,7 @@ DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY}
 DATA_DIR=/app/data
 WORKSPACES_DIR=/app/data/workspaces
 WORKSPACE_GROUP_GID=${WORKSPACE_GROUP_GID}
-TRUST_PROXY=loopback
+TRUST_PROXY=loopback,uniquelocal
 ALLOW_CROSS_SITE_IFRAME=false
 DOCKER_NETWORK=${DOCKER_NET}
 CADDYFILE_PATH=/etc/caddy/Caddyfile
@@ -255,7 +255,7 @@ else
   grep -q '^DOCKER_NETWORK=' "${INSTALL_DIR}/.env" || echo "DOCKER_NETWORK=${DOCKER_NET}" >> "${INSTALL_DIR}/.env"
   grep -q '^CADDY_CONTAINER_NAME=' "${INSTALL_DIR}/.env" || echo "CADDY_CONTAINER_NAME=caddy" >> "${INSTALL_DIR}/.env"
   grep -q '^WORKSPACE_GROUP_GID=' "${INSTALL_DIR}/.env" || echo "WORKSPACE_GROUP_GID=${WORKSPACE_GROUP_GID}" >> "${INSTALL_DIR}/.env"
-  grep -q '^TRUST_PROXY=' "${INSTALL_DIR}/.env" || echo "TRUST_PROXY=loopback" >> "${INSTALL_DIR}/.env"
+  grep -q '^TRUST_PROXY=' "${INSTALL_DIR}/.env" || echo "TRUST_PROXY=loopback,uniquelocal" >> "${INSTALL_DIR}/.env"
   grep -q '^ALLOW_CROSS_SITE_IFRAME=' "${INSTALL_DIR}/.env" || echo "ALLOW_CROSS_SITE_IFRAME=false" >> "${INSTALL_DIR}/.env"
   grep -q '^BESZEL_KEY=' "${INSTALL_DIR}/.env" || echo "BESZEL_KEY=" >> "${INSTALL_DIR}/.env"
   grep -q '^GHCR_MIRROR=' "${INSTALL_DIR}/.env" || echo "GHCR_MIRROR=${GHCR_MIRROR_VAL}" >> "${INSTALL_DIR}/.env"

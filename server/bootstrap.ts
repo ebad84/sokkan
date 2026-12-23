@@ -160,7 +160,7 @@ export function generatePanelComposeYaml(opts: BootstrapOptions): string {
   const beszelBlock = opts.includeBeszel
     ? `
   beszel:
-    image: henrygd/beszel:latest
+    image: henrygd/beszel:0.21.2
     container_name: beszel
     restart: unless-stopped
     mem_limit: 200m
@@ -171,7 +171,7 @@ export function generatePanelComposeYaml(opts: BootstrapOptions): string {
       - beszel_socket:/beszel_socket
 
   beszel-agent:
-    image: henrygd/beszel-agent:latest
+    image: henrygd/beszel-agent:0.21.2
     container_name: beszel-agent
     restart: unless-stopped
     mem_limit: 100m

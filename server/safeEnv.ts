@@ -47,3 +47,23 @@ export function buildSafeChildEnv(extraEnv?: Record<string, string>): Record<str
   }
   return out;
 }
+
+export function resolveTrustProxySetting(
+  raw: string | undefined = process.env.TRUST_PROXY,
+): boolean | number | string | string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return ['loopback', 'uniquelocal'];
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  const asNum = Number(trimmed);
+  if (Number.isInteger(asNum) && asNum >= 0) return asNum;
+  if (trimmed.includes(',')) {
+    const parts = trimmed
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return ['loopback', 'uniquelocal'];
+    return parts.length === 1 ? parts[0] : parts;
+  }
+  return trimmed;
+}
