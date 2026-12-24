@@ -9,11 +9,11 @@ export function selectComposeWebService(model: ComposeModel, requested: string):
   const services = Object.keys(model.services ?? {});
   const name = requested.trim();
   if (name) {
-    if (!services.includes(name)) throw new Error(`سرویس وب Compose با نام ${name} پیدا نشد.`);
+      if (!services.includes(name)) throw new Error(`سرویس وب Compose با نام «${name}» در فایل Compose پیدا نشد؛ نام را در تنظیمات پروژه اصلاح کنید (فقط ادمین).`);
     return name;
   }
   if (services.length === 1) return services[0];
-  throw new Error('برای Compose چندسرویسی باید نام سرویس وب را مشخص کنید.');
+    throw new Error('برای پروژه Compose چندسرویسی باید «نام سرویس وب در Compose» در تنظیمات پروژه (فقط ادمین) مشخص شود؛ مثلاً web یا api.');
 }
 
 /** Generate an additional Compose file; do not edit the user's Compose file. */

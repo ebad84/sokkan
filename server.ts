@@ -2307,6 +2307,12 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
     if (composeWebService && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(composeWebService)) {
       res.status(400).json({ error: 'نام سرویس وب Compose نامعتبر است.' }); return;
     }
+    if (buildMode === 'compose' && !composeWebService) {
+      res.status(400).json({
+        error: 'نام سرویس وب Compose الزامی است (تنظیمات پروژه ← نام سرویس وب در Compose، فقط ادمین). برای پروژه چندسرویسی نام سرویس عمومی مثل web یا api را وارد کنید.',
+      });
+      return;
+    }
     const containerPort = Number(body.containerPort || 3000);
     if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
       res.status(400).json({ error: 'شماره پورت کانتینر باید بین ۱ تا ۶۵۵۳۵ باشد.' });
@@ -2672,6 +2678,12 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
     }
     if (composeWebService && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(composeWebService)) {
       res.status(400).json({ error: 'نام سرویس وب Compose نامعتبر است.' }); return;
+    }
+    if (buildMode === 'compose' && !composeWebService) {
+      res.status(400).json({
+        error: 'نام سرویس وب Compose الزامی است (تنظیمات پروژه ← نام سرویس وب در Compose، فقط ادمین). برای پروژه چندسرویسی نام سرویس عمومی مثل web یا api را وارد کنید.',
+      });
+      return;
     }
     if (body.dockerRunArgs !== undefined && user.role !== 'admin') {
       res.status(403).json({ error: 'تنها مدیر می‌تواند گزینه‌های سفارشی docker run را تغییر دهد.' });
@@ -4527,6 +4539,8 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         }
         if (typeof rawProj.composeWebService === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(rawProj.composeWebService.trim())) {
           db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(rawProj.composeWebService.trim(), id);
+        } else if (rawProj.buildMode === 'compose') {
+          warnings.push(`پروژه Compose «${slug}» نام سرویس وب ندارد؛ پس از بازیابی توسط ادمین در تنظیمات پروژه تکمیل شود.`);
         }
         if (rawProj.containerCommand !== undefined) {
           try {

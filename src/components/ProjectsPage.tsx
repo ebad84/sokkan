@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiFetch, streamDeploymentLogs } from '../api';
+import { pickComposeWebService } from '../lib/composeDetect';
 import {
   PIPELINE_STEPS,
   extractLastLogLine,
@@ -708,8 +709,15 @@ export function ProjectsPage({
         }
       }
       setBranch(res.defaultBranch);
-      setBuildMode(res.detectedBuildMode === 'compose' ? 'compose' : 'dockerfile');
+      const detectedCompose = res.detectedBuildMode === 'compose';
+      setBuildMode(detectedCompose ? 'compose' : 'dockerfile');
       setBuildFilePath(res.detectedBuildFile || 'Dockerfile');
+      if (detectedCompose) {
+        const suggested = pickComposeWebService(res.composeServices ?? []);
+        setComposeWebService((prev) => suggested || (preserveNames ? prev : ''));
+      } else {
+        setComposeWebService('');
+      }
       if (res.owner && res.repo) {
         setGhcrImage(`ghcr.io/${res.owner.toLowerCase()}/${res.repo.toLowerCase()}:latest`);
       }
@@ -829,8 +837,14 @@ export function ProjectsPage({
 
   const handleCreateProject = async (e: FormEvent) => {
     e.preventDefault();
-    setCreating(true);
     setInspectError('');
+    if (buildMode === 'compose' && !composeWebService.trim()) {
+      setInspectError(
+        'برای پروژه Compose، «نام سرویس وب در Compose» (تنظیمات پروژه، فقط ادمین) الزامی است؛ مثلاً web یا api.',
+      );
+      return;
+    }
+    setCreating(true);
     try {
       const effectiveRows = addEnvMode === 'raw' ? parseEnvText(addEnvRawText) : addEnvRows;
       const envVars = rowsToEnvRecord(effectiveRows);
@@ -1183,9 +1197,15 @@ export function ProjectsPage({
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault();
     if (!editingProject) return;
-    setSavingEdit(true);
     setEditError('');
     setActionError('');
+    if (isAdmin && editingProject.buildMode === 'compose' && !editComposeWebService.trim()) {
+      setEditError(
+        'نام سرویس وب Compose الزامی است (تنظیمات پروژه ← نام سرویس وب در Compose، فقط ادمین). برای پروژه چندسرویسی نام سرویس عمومی مثل web یا api را وارد کنید.',
+      );
+      return;
+    }
+    setSavingEdit(true);
     try {
       const effectiveRows: EnvEntryRow[] =
         editEnvMode === 'raw' ? parseEnvText(editEnvRawText) : editEnvRows;
@@ -1839,8 +1859,22 @@ export function ProjectsPage({
                 {isAdmin && buildMode === 'compose' && (
                   <div>
                     <label className="block text-slate-300 mb-1">نام سرویس وب در Compose</label>
-                    <input dir="ltr" value={composeWebService} onChange={(e) => setComposeWebService(e.target.value)} placeholder="api" className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
-                    <p className="text-slate-400 mt-1">برای مسیردهی دامنه، در Compose چندسرویسی نام سرویس وب را وارد کنید؛ فقط همان سرویس به شبکه Caddy وصل می‌شود.</p>
+                    <input dir="ltr" required value={composeWebService} onChange={(e) => setComposeWebService(e.target.value)} placeholder="web یا api" className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                    <p className="text-slate-400 mt-1">برای مسیردهی دامنه، نام سرویس وب را در Compose وارد کنید؛ فقط همان سرویس به شبکه Caddy وصل می‌شود. برای پروژه چندسرویسی این فیلد الزامی است.</p>
+                    {inspectResult?.composeServices && inspectResult.composeServices.length > 0 && (
+                      <p className="text-[11px] text-sky-300/80 mt-1">
+                        سرویس‌های شناسایی‌شده در Compose:{' '}
+                        {inspectResult.composeServices
+                          .map((svc) => {
+                            const portText = svc.ports?.length ? ` پورت ${svc.ports.join('، ')}` : '';
+                            return `${svc.name}${portText}${svc.hasBuild ? ' [build]' : ''}`;
+                          })
+                          .join(' | ')}
+                        {!composeWebService && inspectResult.composeServices.length > 1
+                          ? ' — چند سرویس شناسایی شد؛ نام سرویس وب را دستی مشخص کنید.'
+                          : ''}
+                      </p>
+                    )}
                   </div>
                 )}
                 <div>
@@ -2145,8 +2179,8 @@ export function ProjectsPage({
               {isAdmin && editingProject.buildMode === 'compose' && (
                 <div>
                   <label className="block text-slate-300 mb-1">نام سرویس وب در Compose</label>
-                  <input dir="ltr" value={editComposeWebService} onChange={(e) => setEditComposeWebService(e.target.value)} placeholder="api" className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
-                  <p className="text-slate-400 mt-1">برای دامنه، سرویس وب Compose را انتخاب کنید؛ تغییر پس از استقرار مجدد اعمال می‌شود.</p>
+                  <input dir="ltr" required value={editComposeWebService} onChange={(e) => setEditComposeWebService(e.target.value)} placeholder="web یا api" className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3 py-2 text-slate-100 font-mono" />
+                  <p className="text-slate-400 mt-1">برای دامنه، سرویس وب Compose را وارد کنید (برای پروژه چندسرویسی الزامی است)؛ تغییر پس از استقرار مجدد اعمال می‌شود.</p>
                 </div>
               )}
 
