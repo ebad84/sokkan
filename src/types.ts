@@ -9,6 +9,7 @@ export interface AuthStatus {
   authenticated: boolean;
   needsSetup: boolean;
   envPasscodeActive: boolean;
+  setupTokenRequired?: boolean;
   caddyUser?: string;
   user?: AuthUser;
 }

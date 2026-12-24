@@ -544,6 +544,9 @@ export async function triggerDeployment(
     throw new Error('تنظیمات docker_run_args_json پروژه نامعتبر است.');
   }
   const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
+  if (owner && owner.is_active !== 1) {
+    throw new Error('مالک این پروژه غیرفعال است؛ تا فعال‌سازی مجدد امکان استقرار وجود ندارد.');
+  }
   if ((project.build_mode === 'compose' || project.build_mode === 'nodejs' || parsedRunArgs.length > 0) && !requestedByAdminId && (!owner || owner.role !== 'admin' || owner.is_active !== 1)) {
     throw new Error('استقرار Compose یا گزینه‌های سفارشی Docker نیازمند مدیر فعال است.');
   }
@@ -620,6 +623,14 @@ async function pumpDeployQueue(): Promise<void> {
       // Re-check authorization at execution, including queued jobs surviving restarts.
       const admin = job.requested_by_admin_id && db.prepare("SELECT 1 FROM users WHERE id = ? AND role = 'admin' AND is_active = 1").get(job.requested_by_admin_id);
       const owner = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(project.owner_user_id) as { role: string; is_active: number } | undefined;
+      if (owner && owner.is_active !== 1) {
+        const message = 'حساب مالک پروژه غیرفعال شده است؛ استقرار انجام نشد.';
+        db.prepare("UPDATE deployments SET status = 'failed', finished_at = ?, current_step = 'failed', current_step_label = ?, logs = logs || ? WHERE id = ?")
+          .run(new Date().toISOString(), message, message, job.id);
+        db.prepare("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?").run(new Date().toISOString(), project.id);
+        deployLogBus.emit(`done:${job.id}`, 'failed');
+        continue;
+      }
       let jobRunArgs: string[] = [];
       try {
         jobRunArgs = validateDockerRunArgs(JSON.parse(project.docker_run_args_json));
@@ -1214,7 +1225,13 @@ async function executePipeline(
     if (project.caddy_enabled === 1 && project.domain.trim()) {
       setDeployProgress(deploymentId, 'caddy', `همگام‌سازی دامنه ${project.domain} در Caddy...`, 94);
       appendDeployLog(deploymentId, `همگام‌سازی دامنه ${project.domain} و Reload کردن Caddy...`);
-      await syncProjectsToCaddyfile(`دیپلوی خودکار ${project.slug}`);
+      try {
+        await syncProjectsToCaddyfile(`دیپلوی خودکار ${project.slug}`);
+      } catch (caddyErr) {
+        const caddyMsg = caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy';
+        appendDeployLog(deploymentId, `هشدار Caddy: کانتینر دیپلوی شد ولی مسیر دامنه اعمال نشد: ${caddyMsg}`);
+        setDeployProgress(deploymentId, 'caddy', 'کانتینر اجرا شد؛ مسیر Caddy نیاز به بررسی دارد', 97);
+      }
     }
 
     const doneAt = new Date().toISOString();
@@ -1410,6 +1427,8 @@ async function reconcileRuntimeNetworks(): Promise<void> {
         if (!target) continue;
         for (const netName of target.networks) {
           if (caddyNetworks.has(netName) || ['host', 'none', 'bridge'].includes(netName)) continue;
+          const netInfo = await inspectDockerNetwork(netName);
+          if (!netInfo || netInfo.internal) continue;
           const attached = await connectContainerToNetwork(caddyName, netName).catch(() => false);
           if (attached) {
             caddyNetworks.add(netName);

@@ -5,7 +5,7 @@
 # =====================================================================
 set -euo pipefail
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 ORIG_PWD="$PWD"
 
 resolve_install_dir() {
@@ -98,6 +98,25 @@ run_docker() {
   fi
 }
 
+# Restore repository ownership after root-run operations (sudo sokkan update/migrate)
+# because git pull and atomic .env rewrites create root-owned files.
+fix_repo_ownership() {
+  local target="${SUDO_USER:-}"
+  [ -n "$target" ] && [ "$target" != "root" ] || return 0
+  [ "$(id -u)" = "0" ] || return 0
+  chown "$target:$target" "$INSTALL_DIR" 2>/dev/null || true
+  find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name data \
+    -exec chown -R "$target:$target" {} + 2>/dev/null || true
+  chown "$target" "$INSTALL_DIR/data" 2>/dev/null || true
+  if [ -d "$INSTALL_DIR/data/workspaces" ]; then
+    local wg_gid
+    wg_gid="$(read_env_val WORKSPACE_GROUP_GID 10001)"
+    chown "$target" "$INSTALL_DIR/data/workspaces" 2>/dev/null || true
+    chgrp "$wg_gid" "$INSTALL_DIR/data/workspaces" 2>/dev/null || true
+    chmod 2775 "$INSTALL_DIR/data/workspaces" 2>/dev/null || true
+  fi
+}
+
 create_online_backup() {
   local out_path="$1"
   local out_dir
@@ -181,6 +200,9 @@ run_migrate_env() {
     local k="$1"
     local v="$2"
     if ! grep -qE "^[[:space:]]*(export[[:space:]]+)?${k}=" .env; then
+      if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then
+        printf '\n' >> .env
+      fi
       printf '%s=%s\n' "$k" "$v" >> .env
       echo "[+] Added missing .env key: ${k}"
       added=$((added + 1))
@@ -237,7 +259,9 @@ run_migrate_permissions() {
   mkdir -p "$ws_dir"
   echo "[+] Applying non-recursive group (${wg_gid}) and setgid (2775) to ${ws_dir} and direct subdirs..."
   if [ -w "$ws_dir" ] && chgrp "$wg_gid" "$ws_dir" 2>/dev/null; then
-    find "$ws_dir" -maxdepth 1 -type d ! -type l -exec chgrp "$wg_gid" {} + -exec chmod 2775 {} +
+    if ! find "$ws_dir" -maxdepth 1 -type d ! -type l -exec chgrp "$wg_gid" {} + -exec chmod 2775 {} + 2>/dev/null; then
+      sudo find "$ws_dir" -maxdepth 1 -type d ! -type l -exec chgrp "$wg_gid" {} + -exec chmod 2775 {} +
+    fi
   else
     sudo find "$ws_dir" -maxdepth 1 -type d ! -type l -exec chgrp "$wg_gid" {} + -exec chmod 2775 {} +
   fi
@@ -370,6 +394,7 @@ case "$CMD" in
       echo "[+] Pulling latest Sokkan changes in ${INSTALL_DIR}..."
       git config core.fileMode false || true
       git pull --ff-only
+      fix_repo_ownership
 
       # 3. Re-exec the updated CLI script so new migrate/update steps run immediately
       chmod +x "${INSTALL_DIR}/bin/sokkan"
@@ -396,6 +421,7 @@ case "$CMD" in
     # 4. Idempotent migrations (.env + non-recursive workspace group/2775)
     run_migrate_env
     run_migrate_permissions
+    fix_repo_ownership
 
     # Warn if docker-compose.yml changed non-panel services (do NOT auto-recreate Caddy)
     COMPOSE_CHANGED="no"
@@ -476,6 +502,7 @@ case "$CMD" in
     git reset --hard "$ROLLBACK_HEAD"
     run_migrate_env
     run_migrate_permissions
+    fix_repo_ownership
     export SOKKAN_COMMIT_SHA="$ROLLBACK_HEAD"
     run_docker compose up -d --build --remove-orphans
     echo "[+] Waiting for Sokkan health check after rollback..."

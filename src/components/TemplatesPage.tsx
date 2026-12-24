@@ -17,7 +17,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiFetch } from '../api';
 import { parseEnvText, rowsToEnvRecord, serializeEnvRows, type EnvEntryRow } from '../lib/envFile';
 import {
@@ -42,6 +42,7 @@ const CATEGORY_LABELS: Record<'all' | 'database' | 'app' | 'tool', string> = {
 };
 
 export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps) {
+  const svcEnvRequestRef = useRef(0);
   const [templates, setTemplates] = useState<ServiceTemplate[]>([]);
   const [services, setServices] = useState<DeployedService[]>([]);
   const [loading, setLoading] = useState(true);
@@ -198,6 +199,7 @@ export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps
   };
 
   const openServiceEnvModal = async (svc: DeployedService) => {
+    const requestId = ++svcEnvRequestRef.current;
     setEditingServiceEnv(svc);
     setSvcEnvRows([]);
     setSvcEnvRawText('');
@@ -211,13 +213,17 @@ export function TemplatesPage({ networks, onServiceChanged }: TemplatesPageProps
         entries: Array<{ key: string; value: string }>;
         rawEnvText: string;
       }>(`/api/services/${encodeURIComponent(svc.id)}/env`);
+      if (svcEnvRequestRef.current !== requestId) return;
       const rows = toEditableEnvRows(res.entries ?? []);
       setSvcEnvRows(rows);
       setSvcEnvRawText(res.rawEnvText ?? serializeEnvRows(rows));
     } catch (err) {
+      if (svcEnvRequestRef.current !== requestId) return;
       setSvcEnvError(err instanceof Error ? err.message : 'خطا در خواندن متغیرهای سرویس');
     } finally {
-      setSvcEnvLoading(false);
+      if (svcEnvRequestRef.current === requestId) {
+        setSvcEnvLoading(false);
+      }
     }
   };
 

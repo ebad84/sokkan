@@ -58,7 +58,7 @@ export function createComposeIngressOverride(
       newNetworks[extraKey] = { external: true, name: extra };
     }
     if (extraKey !== key && extraKey !== 'default') {
-      additions[extraKey] = {};
+      additions[extraKey] = { aliases: [alias] };
     }
   }
   const serviceOverride: Record<string, unknown> = { networks: additions };

@@ -70,16 +70,16 @@ sudo systemctl enable --now docker
 HUB_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://registry-1.docker.io/v2/ || true)
 GHCR_CODE=\$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://ghcr.io/v2/ || true)
 GHCR_MIRROR_VAL=""
-if [ "\$HUB_CODE" != "401" ]; then
-  sudo tee /etc/docker/daemon.json >/dev/null <<'JSON'
-{
-  "registry-mirrors": ["https://docker.arvancloud.ir","https://registry.docker.ir"],
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "10m", "max-file": "3" }
-}
-JSON
-  sudo systemctl restart docker
+EXISTING_DAEMON_JSON="{}"
+if [ -s /etc/docker/daemon.json ]; then
+  EXISTING_DAEMON_JSON="\$(sudo cat /etc/docker/daemon.json | jq '.' 2>/dev/null || echo '{}')"
 fi
+if [ "\$HUB_CODE" = "401" ]; then
+  printf '%s\n' "\$EXISTING_DAEMON_JSON" | jq '. + {"log-driver": (.["log-driver"] // "json-file"), "log-opts": (.["log-opts"] // {"max-size": "10m", "max-file": "3"})}' | sudo tee /etc/docker/daemon.json >/dev/null
+else
+  printf '%s\n' "\$EXISTING_DAEMON_JSON" | jq '. + {"registry-mirrors": (((.["registry-mirrors"] // []) + ["https://docker.arvancloud.ir","https://registry.docker.ir"]) | unique), "log-driver": (.["log-driver"] // "json-file"), "log-opts": (.["log-opts"] // {"max-size": "10m", "max-file": "3"})}' | sudo tee /etc/docker/daemon.json >/dev/null
+fi
+sudo systemctl restart docker || true
 if [ "\$GHCR_CODE" != "401" ] && [ "\$GHCR_CODE" != "200" ]; then
   GHCR_MIRROR_VAL="mirror-ghcr.pkg.shecan.ir"
   sudo mkdir -p /etc/containerd/certs.d/ghcr.io
@@ -137,6 +137,10 @@ else
     exit 1
   fi
 fi
+ENV_PORT="\$(grep -E '^[[:space:]]*(export[[:space:]]+)?PORT=' "\${INSTALL_DIR}/.env" | tail -n 1 | cut -d= -f2- | sed -E 's/[^0-9]//g' || true)"
+if [ -n "\$ENV_PORT" ]; then
+  PANEL_PORT="\$ENV_PORT"
+fi
 
 if [ ! -f "\${INSTALL_DIR}/caddy/Caddyfile" ]; then
   BASIC_AUTH_HASH="\$(printf '%s\\n%s\\n' "\${BASIC_AUTH_PASS}" "\${BASIC_AUTH_PASS}" | sudo docker run --rm -i caddy:2.11.9 caddy hash-password)"
@@ -182,12 +186,7 @@ fi
 
 if [ "\$TARGET_USER" != "root" ]; then
   sudo chown "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR" 2>/dev/null || true
-  for item in "\$INSTALL_DIR"/*; do
-    [ "\$(basename "\$item")" = "data" ] && continue
-    sudo chown -R "\$TARGET_USER:\$TARGET_USER" "\$item" 2>/dev/null || true
-  done
-  [ -e "\$INSTALL_DIR/.env" ] && sudo chown "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR/.env"
-  [ -e "\$INSTALL_DIR/.git" ] && sudo chown -R "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR/.git"
+  sudo find "\$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name data -exec chown -R "\$TARGET_USER:\$TARGET_USER" {} + 2>/dev/null || true
   sudo chown "\$TARGET_USER:\$TARGET_USER" "\$INSTALL_DIR/data" 2>/dev/null || true
   if [ -d "\$INSTALL_DIR/data/workspaces" ]; then
     sudo chown "\$TARGET_USER" "\$INSTALL_DIR/data/workspaces" 2>/dev/null || true

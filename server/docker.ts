@@ -719,6 +719,7 @@ export async function probeTargetInNetwork(params: {
     const targetUrl = `http://${member.ipv4Address}:${params.port}${params.reqPath}`;
     const res = await fetch(targetUrl, {
       method: params.method,
+      redirect: 'manual',
       signal: controller.signal,
     });
     clearTimeout(timer);

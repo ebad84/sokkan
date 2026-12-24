@@ -12,6 +12,7 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [setupToken, setSetupToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -33,7 +34,9 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
     setLoading(true);
     try {
       const endpoint = isSetup ? '/api/auth/setup' : '/api/auth/login';
-      const payload = isSetup ? { password } : { username: username.trim() || 'admin', password };
+      const payload = isSetup
+        ? { password, ...(setupToken.trim() ? { setupToken: setupToken.trim() } : {}) }
+        : { username: username.trim() || 'admin', password };
       const data = await apiFetch<{ token: string; user: AuthUser }>(endpoint, {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -89,6 +92,24 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
             <div className="bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3.5 py-2.5 flex items-center justify-between text-xs">
               <span className="text-slate-400">نام کاربری مدیر کل</span>
               <span className="font-mono text-sky-400">admin</span>
+            </div>
+          )}
+
+          {isSetup && authStatus.setupTokenRequired && (
+            <div>
+              <label htmlFor="panel-setup-token" className="block text-xs font-medium text-slate-300 mb-1.5">
+                توکن راه‌اندازی اولیه (PANEL_SETUP_TOKEN)
+              </label>
+              <input
+                id="panel-setup-token"
+                type="password"
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                required
+                dir="ltr"
+                placeholder="مقدار PANEL_SETUP_TOKEN"
+                className="w-full bg-[#0B0F17] border border-[#1F2937] rounded-lg px-3.5 py-2.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-sky-500 transition-colors"
+              />
             </div>
           )}
 

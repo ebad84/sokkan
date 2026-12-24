@@ -477,27 +477,40 @@ export function ensurePersonalNetwork(ownerUserId: string): PrivateNetworkRow {
 
   const { slug, dockerName } = personalNetworkIdentity(ownerUserId);
   const now = new Date().toISOString();
-  const id = `net_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
-  try {
+  const insertPersonal = (candidateSlug: string, candidateDockerName: string): void => {
+    const id = `net_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
     db.prepare(
       `INSERT INTO private_networks (
         id, name, slug, docker_name, owner_user_id, description, subnet, internal_only, is_personal, created_at, updated_at
       ) VALUES (?, 'شبکه شخصی', ?, ?, ?, '', '', 0, 1, ?, ?)`,
-    ).run(id, slug, dockerName, ownerUserId, now, now);
+    ).run(id, candidateSlug, candidateDockerName, ownerUserId, now, now);
+  };
+
+  try {
+    insertPersonal(slug, dockerName);
   } catch {
-    // Another concurrent request or a legacy user-created network may hold the deterministic slug.
+    // A legacy user-created network or another owner may hold the deterministic slug.
+    // Never adopt a network owned by someone else; try suffixed deterministic names instead.
+    const legacy = db
+      .prepare('SELECT * FROM private_networks WHERE (slug = ? OR docker_name = ?) LIMIT 1')
+      .get(slug, dockerName) as PrivateNetworkRow | undefined;
+    if (legacy && legacy.owner_user_id === ownerUserId) {
+      db.prepare('UPDATE private_networks SET is_personal = 1 WHERE id = ?').run(legacy.id);
+      return { ...legacy, is_personal: 1 };
+    }
+    for (let attempt = 2; attempt <= 50; attempt += 1) {
+      try {
+        insertPersonal(`${slug}-${attempt}`, `${dockerName}-${attempt}`);
+        break;
+      } catch {
+        // Try next suffix.
+      }
+    }
   }
   const created = db
     .prepare('SELECT * FROM private_networks WHERE owner_user_id = ? AND is_personal = 1 LIMIT 1')
     .get(ownerUserId) as PrivateNetworkRow | undefined;
   if (created) return created;
-  const legacy = db
-    .prepare('SELECT * FROM private_networks WHERE slug = ? OR docker_name = ? LIMIT 1')
-    .get(slug, dockerName) as PrivateNetworkRow | undefined;
-  if (legacy) {
-    db.prepare('UPDATE private_networks SET is_personal = 1 WHERE id = ?').run(legacy.id);
-    return { ...legacy, is_personal: 1 };
-  }
   throw new Error('Failed to initialize personal network.');
 }
 

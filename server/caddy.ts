@@ -274,10 +274,11 @@ export async function validateCaddyfile(
   valid: boolean;
   errors: string[];
   validatedBy: 'caddy_api' | 'caddy_docker' | 'caddy_cli' | 'syntax_checker';
+  reason?: 'invalid' | 'unavailable';
 }> {
   const local = checkCaddySyntaxLocally(content);
   if (!local.valid) {
-    return { valid: false, errors: local.errors, validatedBy: 'syntax_checker' };
+    return { valid: false, errors: local.errors, validatedBy: 'syntax_checker', reason: 'invalid' };
   }
 
   const caddyStatus = await isCaddyAvailable();
@@ -297,6 +298,7 @@ export async function validateCaddyfile(
             valid: false,
             errors: [msg || `خطای اعتبارسنجی Caddy Admin API (${res.status})`],
             validatedBy: 'caddy_api',
+            reason: 'invalid',
           };
         }
         return { valid: true, errors: [], validatedBy: 'caddy_api' };
@@ -327,6 +329,7 @@ export async function validateCaddyfile(
           valid: false,
           errors: [formatExecError(err, 'خطا در اعتبارسنجی Caddyfile داخل کانتینر Caddy')],
           validatedBy: 'caddy_docker',
+          reason: 'invalid',
         };
       } finally {
         if (fs.existsSync(hostTmpPath)) {
@@ -349,6 +352,7 @@ export async function validateCaddyfile(
         valid: false,
         errors: [formatExecError(err, 'خطا در اعتبارسنجی Caddyfile')],
         validatedBy: 'caddy_cli',
+        reason: 'invalid',
       };
     } finally {
       if (fs.existsSync(tmpPath)) {
@@ -361,6 +365,7 @@ export async function validateCaddyfile(
     valid: false,
     errors: ['Caddy در دسترس نیست؛ اعتبارسنجی واقعی Caddyfile ممکن نشد. لطفاً اتصال کانتینر Caddy را بررسی کنید.'],
     validatedBy: 'syntax_checker',
+    reason: 'unavailable',
   };
 }
 
@@ -404,7 +409,9 @@ export async function applyCaddyfile(
   return withCaddyApplyLock(async () => {
     const validation = await validateCaddyfile(content);
     if (!validation.valid) {
-      throw new Error(validation.errors.join(' | '));
+      const err = new Error(validation.errors.join(' | ')) as Error & { caddyInvalidConfig?: boolean };
+      err.caddyInvalidConfig = validation.reason !== 'unavailable';
+      throw err;
     }
 
     const diskPath = getCaddyfileDiskPath();
@@ -507,29 +514,25 @@ export async function ensureCaddyNetworkBridge(
   const dockerUp = await isDockerAvailable();
   if (!dockerUp) return;
   const caddyContainer = getCaddyContainerName();
-  const netNames = new Set<string>();
+  const netOptions = new Map<string, { internal: boolean; subnet?: string; ownerUserId: string }>();
 
-  for (const p of projects) {
-    if (p.caddy_enabled === 1 && p.domain.trim()) {
-      for (const n of getResourcePrivateNetworks('project', p.id, p.private_network_id, p.owner_user_id)) {
-        if (n.internal_only === 0) {
-          netNames.add(n.docker_name);
-        }
+  const collectNetworks = (resourceType: 'project' | 'service', meta: ProjectRow | ServiceRow) => {
+    if (meta.caddy_enabled !== 1 || !meta.domain.trim()) return;
+    for (const n of getResourcePrivateNetworks(resourceType, meta.id, meta.private_network_id, meta.owner_user_id)) {
+      if (n.internal_only === 0) {
+        netOptions.set(n.docker_name, {
+          internal: false,
+          subnet: n.subnet || undefined,
+          ownerUserId: n.owner_user_id,
+        });
       }
     }
-  }
-  for (const s of services) {
-    if (s.caddy_enabled === 1 && s.domain.trim()) {
-      for (const n of getResourcePrivateNetworks('service', s.id, s.private_network_id, s.owner_user_id)) {
-        if (n.internal_only === 0) {
-          netNames.add(n.docker_name);
-        }
-      }
-    }
-  }
+  };
+  for (const p of projects) collectNetworks('project', p);
+  for (const s of services) collectNetworks('service', s);
 
-  for (const netName of netNames) {
-    await ensureDockerNetwork(netName);
+  for (const [netName, options] of netOptions) {
+    await ensureDockerNetwork(netName, options);
     const attached = await connectContainerToNetwork(caddyContainer, netName);
     if (!attached) {
       console.warn(`[caddy] failed to attach ${caddyContainer} to network ${netName}`);

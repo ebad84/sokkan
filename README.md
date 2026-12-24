@@ -137,7 +137,9 @@ sudo bash bootstrap-vps.sh
 
 ```bash
 sokkan status                  # نمایش وضعیت سرویس‌ها و مصرف رم/CPU کانتینرها
-sokkan update                  # دریافت آخرین نسخه از گیت و بیلد مجدد sokkan-panel
+sokkan update                  # دریافت آخرین نسخه از گیت، بکاپ، migrate و بیلد مجدد sokkan-panel
+sokkan update --full           # آپدیت کامل استک (شامل تغییرات docker-compose مثل Caddy/Kuma)
+sokkan migrate [env|permissions|caddy] # اجرای دستورهای idempotent مهاجرت
 sokkan logs [service] [lines]  # مشاهده لاگ زنده (پیش‌فرض: sokkan-panel)
 sokkan restart [service]       # ری‌استارت کردن کل استک یا یک سرویس مشخص
 sokkan reload-caddy            # اعتبارسنجی و Reload زنده Caddyfile
@@ -152,14 +154,20 @@ sokkan help                    # نمایش لیست کامل دستورات
 ### به‌روزرسانی سریع روی سرور
 
 ```bash
-sokkan update
+sokkan update            # فقط کد پنل؛ اگر docker-compose.yml عوض شده باشد هشدار می‌دهد
+sokkan update --full     # آپدیت کامل استک (Caddy و سرویس‌های Compose هم بازسازی می‌شوند)
 ```
 
-یا به‌صورت دستی:
+هر دو دستور پیش از تغییرات بکاپ online/offline می‌گیرند، `git pull --ff-only` می‌زنند، migrateها را اجرا می‌کنند و در پایان سلامت و commit را بررسی می‌کنند. از آپدیت دستی با `git pull && docker compose up` خودداری کنید چون بکاپ، migrate و بررسی commit را دور می‌زند.
+
+### بازیابی بکاپ tar (در صورت خرابی جدی)
 
 ```bash
-cd /opt/sokkan
-git pull && sudo docker compose up -d --build sokkan-panel
+sudo sokkan backup            # بکاپ‌های پیش از هر آپدیت هم در data/backups/ ساخته می‌شوند
+# پس از توقف پنل، محتوای آرشیو (.env، caddy/ و data/panel.db) را روی سرور مقصد بازگردانی کنید:
+sudo tar -xzf /opt/sokkan/data/backups/pre-update-XXXXXXXX.tar.gz -C /opt/sokkan
+sudo chown ubuntu:ubuntu /opt/sokkan/.env && sudo chmod 600 /opt/sokkan/.env
+sudo docker compose up -d
 ```
 
 ---

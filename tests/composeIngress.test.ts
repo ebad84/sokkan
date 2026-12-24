@@ -19,7 +19,7 @@ test('Compose ingress targets only a selected web service without guessing', () 
 test('Compose ingress attaches extra networks for the selected web service', () => {
   const model = { services: { api: { networks: { default: {}, private_net: {} } }, db: {} }, networks: { private_net: { name: 'sokkan-net-private' } } };
   const doc = parse(createComposeIngressOverride(model, 'api', 'sokkan-owner-abc', 'sokkan-app', undefined, ['sokkan-net-private', 'sokkan-owner-abc']));
-  assert.deepEqual(doc.services.api.networks.private_net, {});
+  assert.deepEqual(doc.services.api.networks.private_net, { aliases: ['sokkan-app'] });
   assert.deepEqual(doc.services.api.networks.sokkan_ingress.aliases, ['sokkan-app']);
   assert.deepEqual(doc.networks.sokkan_ingress, { external: true, name: 'sokkan-owner-abc' });
   assert.equal(doc.services.db, undefined);

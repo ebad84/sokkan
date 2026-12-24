@@ -491,6 +491,7 @@ export function ProjectsPage({
   onRefresh,
   onInspectDeployment,
 }: ProjectsPageProps) {
+  const envLoadRequestRef = useRef(0);
   const [timeoutMinutes, setTimeoutMinutes] = useState('');
   const [timeoutLoaded, setTimeoutLoaded] = useState(false);
   const [timeoutSaving, setTimeoutSaving] = useState(false);
@@ -1065,19 +1066,24 @@ export function ProjectsPage({
   };
 
   const loadEditEnvVars = async (projectId: string) => {
+    const requestId = ++envLoadRequestRef.current;
     setEnvPreviewLoading(true);
     setEnvPreviewError('');
     try {
       const res = await fetchProjectEnv(projectId, 'saved');
+      if (envLoadRequestRef.current !== requestId) return;
       const loadedRows = toEditableEnvRows(res.entries ?? []);
       setEditEnvRows(loadedRows);
       setEditEnvRawText(res.rawEnvText ?? serializeEnvRows(loadedRows));
       setEditEnvWorkspaceExists(Boolean(res.workspaceEnvExists));
       setEnvPreviewLoaded(true);
     } catch (err) {
+      if (envLoadRequestRef.current !== requestId) return;
       setEnvPreviewError(err instanceof Error ? err.message : 'خطا در دریافت متغیرهای محیطی');
     } finally {
-      setEnvPreviewLoading(false);
+      if (envLoadRequestRef.current === requestId) {
+        setEnvPreviewLoading(false);
+      }
     }
   };
 

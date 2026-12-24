@@ -780,6 +780,7 @@ app.get('/api/auth/status', (req, res) => {
     authenticated: Boolean(user),
     needsSetup,
     envPasscodeActive,
+    setupTokenRequired: Boolean((process.env.PANEL_SETUP_TOKEN ?? '').trim()),
     caddyUser: caddyUser || undefined,
     user: user || undefined,
   });
@@ -1281,6 +1282,7 @@ async function serializePrivateNetwork(net: PrivateNetworkRow, viewer: AuthUser)
     }),
     services: visibleServices.map((s) => {
       const serialized = serializeService(s);
+      const canSeeSecrets = viewer.role === 'admin' || s.owner_user_id === viewer.id;
       return {
         id: s.id,
         templateId: s.template_id,
@@ -1295,7 +1297,7 @@ async function serializePrivateNetwork(net: PrivateNetworkRow, viewer: AuthUser)
         ownerUserId: s.owner_user_id,
         internalHost: serialized.internalHost,
         aliasHost: `${s.slug}:${s.container_port}`,
-        connectionUrl: serialized.connectionUrl,
+        connectionUrl: canSeeSecrets ? serialized.connectionUrl : '',
         ipv4Address: ipByContainer.get(serialized.containerName) || null,
         isPrimaryNetwork: s.private_network_id === net.id,
       };
@@ -1321,7 +1323,7 @@ app.get('/api/networks', requireAuth, async (req: AuthenticatedRequest, res) => 
     }
     const rows =
       user.role === 'admin'
-        ? (db.prepare('SELECT * FROM private_networks ORDER BY is_personal DESC, created_at DESC').all() as PrivateNetworkRow[])
+        ? (db.prepare('SELECT * FROM private_networks ORDER BY (owner_user_id = ?) DESC, is_personal DESC, created_at DESC').all(user.id) as PrivateNetworkRow[])
         : (db
             .prepare(
               `SELECT * FROM private_networks
@@ -1583,7 +1585,12 @@ app.delete('/api/networks/:id/grants/:userId', requireAuth, async (req: Authenti
           );
         }
         if (await isDockerAvailable()) {
-          await disconnectContainerFromNetwork(`sokkan-${item.slug}`, net.docker_name).catch(() => {});
+          const containerNames = await resolveProjectContainerNames(item.slug).catch(
+            () => [`sokkan-${item.slug}`],
+          );
+          for (const containerName of containerNames) {
+            await disconnectContainerFromNetwork(containerName, net.docker_name).catch(() => {});
+          }
         }
       }
     }
@@ -1637,20 +1644,6 @@ app.post('/api/networks/:id/attach', requireAuth, async (req: AuthenticatedReque
       return;
     }
 
-    const now = new Date().toISOString();
-    const attId = generateId('att');
-    db.prepare(
-      `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(network_id, resource_type, resource_id) DO NOTHING`,
-    ).run(attId, net.id, resourceType, row.id, row.slug, now);
-
-    if (!row.private_network_id) {
-      db.prepare(
-        `UPDATE ${resourceType === 'project' ? 'projects' : 'services'} SET private_network_id = ?, updated_at = ? WHERE id = ?`,
-      ).run(net.id, now, row.id);
-    }
-
     const dockerUp = await isDockerAvailable();
     if (dockerUp) {
       await ensureDockerNetwork(net.docker_name, {
@@ -1668,6 +1661,20 @@ app.post('/api/networks/:id/attach', requireAuth, async (req: AuthenticatedReque
           return;
         }
       }
+    }
+
+    const now = new Date().toISOString();
+    const attId = generateId('att');
+    db.prepare(
+      `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(network_id, resource_type, resource_id) DO NOTHING`,
+    ).run(attId, net.id, resourceType, row.id, row.slug, now);
+
+    if (!row.private_network_id) {
+      db.prepare(
+        `UPDATE ${resourceType === 'project' ? 'projects' : 'services'} SET private_network_id = ?, updated_at = ? WHERE id = ?`,
+      ).run(net.id, now, row.id);
     }
 
     const refreshed = db.prepare('SELECT * FROM private_networks WHERE id = ?').get(net.id) as PrivateNetworkRow;
@@ -1821,34 +1828,11 @@ app.post('/api/networks/:id/inject-env', requireAuth, async (req: AuthenticatedR
       return;
     }
 
-    // Ensure target project is attached to this private network so DNS resolves cleanly
-    const now = new Date().toISOString();
-    const attId = generateId('att');
-    db.prepare(
-      `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
-       VALUES (?, ?, 'project', ?, ?, ?)
-       ON CONFLICT(network_id, resource_type, resource_id) DO NOTHING`,
-    ).run(attId, net.id, targetProject.id, targetProject.slug, now);
-
-    if (!targetProject.private_network_id) {
-      db.prepare('UPDATE projects SET private_network_id = ?, updated_at = ? WHERE id = ?').run(
-        net.id,
-        now,
-        targetProject.id,
-      );
-    }
-
     const currentEnv = JSON.parse(decryptSecret(targetProject.env_vars_enc) || '{}') as Record<
       string,
       string
     >;
     currentEnv[finalKey] = injectedValue;
-
-    db.prepare('UPDATE projects SET env_vars_enc = ?, updated_at = ? WHERE id = ?').run(
-      encryptSecret(JSON.stringify(currentEnv)),
-      now,
-      targetProject.id,
-    );
 
     const dockerUp = await isDockerAvailable();
     if (dockerUp) {
@@ -1868,6 +1852,29 @@ app.post('/api/networks/:id/inject-env', requireAuth, async (req: AuthenticatedR
         }
       }
     }
+
+    // Ensure target project is attached to this private network so DNS resolves cleanly
+    const now = new Date().toISOString();
+    const attId = generateId('att');
+    db.prepare(
+      `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
+       VALUES (?, ?, 'project', ?, ?, ?)
+       ON CONFLICT(network_id, resource_type, resource_id) DO NOTHING`,
+    ).run(attId, net.id, targetProject.id, targetProject.slug, now);
+
+    if (!targetProject.private_network_id) {
+      db.prepare('UPDATE projects SET private_network_id = ?, updated_at = ? WHERE id = ?').run(
+        net.id,
+        now,
+        targetProject.id,
+      );
+    }
+
+    db.prepare('UPDATE projects SET env_vars_enc = ?, updated_at = ? WHERE id = ?').run(
+      encryptSecret(JSON.stringify(currentEnv)),
+      now,
+      targetProject.id,
+    );
 
     let deploymentId: string | undefined;
     if (redeploy) {
@@ -2252,7 +2259,7 @@ app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) =>
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-')
       .replace(/^-+|-+$/g, '');
-    if (!name || !rawSlug || !/^[a-z0-9-]+$/.test(rawSlug)) {
+    if (!name || !rawSlug || rawSlug.length > 56 || !/^[a-z0-9][a-z0-9-]{0,55}$/.test(rawSlug)) {
       res.status(400).json({ error: 'نام پروژه و شناسه انگلیسی معتبر (حروف کوچک و خط تیره) الزامی است.' });
       return;
     }
@@ -2657,6 +2664,8 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       body.useGhcrMirror !== undefined ? (body.useGhcrMirror ? 1 : 0) : existing.use_ghcr_mirror;
     const buildFilePath =
       body.buildFilePath !== undefined ? String(body.buildFilePath).trim() : existing.build_file_path;
+    const dockerfileContext =
+      body.dockerfileContext !== undefined ? String(body.dockerfileContext).trim() || '.' : existing.dockerfile_context;
     const composeWebService = body.composeWebService !== undefined ? String(body.composeWebService).trim() : existing.compose_web_service;
     if (body.composeWebService !== undefined && user.role !== 'admin') {
       res.status(403).json({ error: 'تنها مدیر می‌تواند سرویس وب Compose را تغییر دهد.' }); return;
@@ -2768,7 +2777,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
     db.prepare(
       `UPDATE projects SET
         name = ?, branch = ?, build_mode = ?, deploy_strategy = ?, ghcr_image = ?, actions_compose_file = ?, use_ghcr_mirror = ?,
-        build_file_path = ?, container_command_json = ?, docker_run_args_json = ?, container_port = ?,
+        build_file_path = ?, dockerfile_context = ?, container_command_json = ?, docker_run_args_json = ?, container_port = ?,
         domain = ?, caddy_enabled = ?, caddy_extra_directives = ?, auto_deploy_webhook = ?,
         polling_interval_sec = ?, github_token_enc = ?, webhook_secret_enc = ?, env_vars_enc = ?,
         private_network_id = ?, updated_at = ?
@@ -2782,6 +2791,7 @@ app.patch('/api/projects/:id', requireAuth, async (req: AuthenticatedRequest, re
       actionsComposeFile,
       useGhcrMirror,
       buildFilePath,
+      dockerfileContext,
       JSON.stringify(containerCommand),
       JSON.stringify(dockerRunArgs),
       containerPort,
@@ -3390,7 +3400,7 @@ app.post('/api/services', requireAuth, async (req: AuthenticatedRequest, res) =>
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-')
       .replace(/^-+|-+$/g, '');
-    if (!rawSlug || !/^[a-z0-9-]+$/.test(rawSlug)) {
+    if (!rawSlug || !/^[a-z0-9][a-z0-9-]{0,55}$/.test(rawSlug)) {
       res.status(400).json({ error: 'شناسه کانتینر (انگلیسی با حروف کوچک و خط تیره) الزامی است.' });
       return;
     }
@@ -3679,9 +3689,11 @@ app.post('/api/services/:id/:action', requireAuth, async (req: AuthenticatedRequ
   }
   try {
     const dockerUp = await isDockerAvailable();
-    if (dockerUp) {
-      await performContainerAction(`sokkan-${row.slug}`, action as 'start' | 'stop' | 'restart');
+    if (!dockerUp) {
+      res.status(503).json({ error: 'موتور داکر در دسترس نیست؛ عملیات انجام نشد.' });
+      return;
     }
+    await performContainerAction(`sokkan-${row.slug}`, action as 'start' | 'stop' | 'restart');
     const nextStatus = action === 'stop' ? 'stopped' : 'running';
     db.prepare('UPDATE services SET status = ?, updated_at = ? WHERE id = ?').run(
       nextStatus,
@@ -3696,6 +3708,7 @@ app.post('/api/services/:id/:action', requireAuth, async (req: AuthenticatedRequ
 });
 
 app.delete('/api/services/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
   const id = String(req.params.id || '');
   const row = db.prepare('SELECT * FROM services WHERE id = ?').get(id) as ServiceRow | undefined;
   if (!row) {
@@ -3720,6 +3733,9 @@ app.delete('/api/services/:id', requireAuth, async (req: AuthenticatedRequest, r
     volumesRemoved: volResult.volumesRemoved,
     warnings: volResult.warnings,
   });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'حذف سرویس ناموفق بود.' });
+  }
 });
 
 // Caddyfile Global & Managed Routes (Admin Only for Global Caddyfile Management)
@@ -4131,6 +4147,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         db.prepare('DELETE FROM caddy_snapshots').run();
         db.prepare('DELETE FROM github_apps').run();
         db.prepare('DELETE FROM users').run();
+        db.prepare("DELETE FROM settings WHERE key = 'admin_password_hash'").run();
       }
 
       // 1. Restore Users (with password hashes, roles, and active status)
@@ -4202,6 +4219,41 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
             setSetting('admin_password_hash', fallbackAdminRow.password_hash);
           }
         }
+      }
+
+      const activeAdminExists = Boolean(
+        db.prepare("SELECT 1 FROM users WHERE role = 'admin' AND is_active = 1 LIMIT 1").get(),
+      );
+      if (!activeAdminExists && fallbackAdminRow) {
+        const existingFallback = db
+          .prepare('SELECT id FROM users WHERE id = ?')
+          .get(fallbackAdminRow.id) as { id: string } | undefined;
+        if (existingFallback) {
+          db.prepare("UPDATE users SET role = 'admin', is_active = 1, updated_at = ? WHERE id = ?").run(
+            now,
+            fallbackAdminRow.id,
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO users (id, username, display_name, role, password_hash, is_active, created_at, updated_at)
+             VALUES (?, ?, ?, 'admin', ?, 1, ?, ?)`,
+          ).run(
+            fallbackAdminRow.id,
+            fallbackAdminRow.username,
+            fallbackAdminRow.display_name,
+            fallbackAdminRow.password_hash,
+            fallbackAdminRow.created_at,
+            fallbackAdminRow.updated_at,
+          );
+        }
+      }
+      const rootAdminAfterRestore = db
+        .prepare("SELECT password_hash FROM users WHERE id = 'usr_admin' OR username = 'admin' LIMIT 1")
+        .get() as { password_hash: string } | undefined;
+      if (rootAdminAfterRestore?.password_hash) {
+        setSetting('admin_password_hash', rootAdminAfterRestore.password_hash);
+      } else {
+        db.prepare("DELETE FROM settings WHERE key = 'admin_password_hash'").run();
       }
 
       const validUserIds = new Set(
@@ -4295,10 +4347,18 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           .toLowerCase()
           .replace(/[^a-z0-9-]+/g, '-')
           .replace(/^-+|-+$/g, '');
-        if (!slug || !/^[a-z0-9-]+$/.test(slug)) continue;
+        if (!slug || slug.length > 56 || !/^[a-z0-9][a-z0-9-]{0,55}$/.test(slug)) continue;
+        if (isReservedSlug(slug)) {
+          warnings.push(`سرویس با شناسه رزروشده «${slug}» نادیده گرفته شد.`);
+          continue;
+        }
 
         const existingSvc = db.prepare('SELECT id FROM services WHERE slug = ?').get(slug);
         if (existingSvc) continue;
+        if (db.prepare('SELECT id FROM projects WHERE slug = ?').get(slug)) {
+          warnings.push(`سرویس «${slug}» به دلیل تداخل شناسه با یک پروژه نادیده گرفته شد.`);
+          continue;
+        }
 
         const id =
           typeof rawSvc.id === 'string' && rawSvc.id.trim()
@@ -4365,10 +4425,17 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
       // 4. Restore Projects (preserving original ID, GitHub token, webhook secret, envVars, owner & network)
       for (const rawProj of data.projects as Array<Record<string, unknown>>) {
         const slug = String(rawProj.slug || '').trim().toLowerCase();
-        if (!/^[a-z0-9-]+$/.test(slug)) continue;
+        if (!slug || slug.length > 56 || !/^[a-z0-9][a-z0-9-]{0,55}$/.test(slug)) continue;
+        if (isReservedSlug(slug)) {
+          warnings.push(`پروژه با شناسه رزروشده «${slug}» نادیده گرفته شد.`);
+          continue;
+        }
         const existingProj = db.prepare('SELECT id FROM projects WHERE slug = ?').get(slug);
         const existingSvcConflict = db.prepare('SELECT id FROM services WHERE slug = ?').get(slug);
-        if (existingProj || existingSvcConflict) continue;
+        if (existingProj || existingSvcConflict) {
+          if (existingSvcConflict) warnings.push(`پروژه «${slug}» به دلیل تداخل شناسه با یک سرویس نادیده گرفته شد.`);
+          continue;
+        }
 
         let canonicalUrl: string;
         let branch: string;
@@ -4445,7 +4512,16 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           typeof rawProj.updatedAt === 'string' && rawProj.updatedAt ? rawProj.updatedAt : now,
         );
 
-        if (rawProj.buildMode === 'nodejs') db.prepare('UPDATE projects SET node_build_command = ? WHERE id = ?').run(validateNodeBuildCommand(rawProj.nodeBuildCommand ?? 'npm ci && npm run build'), id);
+        if (rawProj.buildMode === 'nodejs') {
+          try {
+            db.prepare('UPDATE projects SET node_build_command = ? WHERE id = ?').run(
+              validateNodeBuildCommand(rawProj.nodeBuildCommand ?? 'npm ci && npm run build'),
+              id,
+            );
+          } catch {
+            warnings.push(`فرمان ساخت Node.js پروژه «${slug}» نامعتبر بود و نادیده گرفته شد.`);
+          }
+        }
         if (primaryNetId) {
           syncPrimaryNetworkAttachment('project', id, slug, primaryNetId, null);
         }
@@ -4453,8 +4529,12 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
           db.prepare('UPDATE projects SET compose_web_service = ? WHERE id = ?').run(rawProj.composeWebService.trim(), id);
         }
         if (rawProj.containerCommand !== undefined) {
-          db.prepare('UPDATE projects SET container_command_json = ? WHERE id = ?')
-            .run(JSON.stringify(validateContainerCommand(rawProj.containerCommand)), id);
+          try {
+            db.prepare('UPDATE projects SET container_command_json = ? WHERE id = ?')
+              .run(JSON.stringify(validateContainerCommand(rawProj.containerCommand)), id);
+          } catch {
+            warnings.push(`فرمان کانتینر پروژه «${slug}» نامعتبر بود و نادیده گرفته شد.`);
+          }
         }
 
         if (rawProj.dockerRunArgs !== undefined) {
@@ -4462,7 +4542,7 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
             db.prepare('UPDATE projects SET docker_run_args_json = ? WHERE id = ?')
               .run(JSON.stringify(validateDockerRunArgs(rawProj.dockerRunArgs)), id);
           } catch {
-            warnings.push(`گزینه‌های docker run پروژه «${name}» نامعتبر بود و نادیده گرفته شد.`);
+            warnings.push(`گزینه‌های docker run پروژه «${slug}» نامعتبر بود و نادیده گرفته شد.`);
           }
         }
 
@@ -4494,9 +4574,8 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
             : generateId('att');
         const info = db
           .prepare(
-            `INSERT INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(network_id, resource_type, resource_id) DO NOTHING`,
+            `INSERT OR IGNORE INTO network_attachments (id, network_id, resource_type, resource_id, alias, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
           )
           .run(
             attId,
@@ -4638,10 +4717,17 @@ app.post('/api/backup/import', requireAuth, requireAdmin, async (req: Authentica
         counts.caddyfileRestored = true;
       } catch (caddyErr) {
         counts.caddyfileRestored = false;
-        storeCaddyfileFallback(data.caddyfile);
-        warnings.push(
-          `Caddyfile پشتیبان در دیسک/دیتابیس ذخیره شد ولی اعمال زنده انجام نشد (بعداً به‌صورت دستی اعمال کنید): ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
-        );
+        const invalidConfig = Boolean((caddyErr as { caddyInvalidConfig?: boolean })?.caddyInvalidConfig);
+        if (!invalidConfig) {
+          storeCaddyfileFallback(data.caddyfile);
+          warnings.push(
+            `Caddyfile پشتیبان در دیسک/دیتابیس ذخیره شد ولی اعمال زنده انجام نشد (بعداً به‌صورت دستی اعمال کنید): ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
+          );
+        } else {
+          warnings.push(
+            `Caddyfile پشتیبان نامعتبر بود و اعمال/ذخیره نشد: ${caddyErr instanceof Error ? caddyErr.message : 'خطای Caddy'}`,
+          );
+        }
       }
     } else if (counts.projects > 0 || counts.services > 0) {
       await syncProjectsToCaddyfile('همگام‌سازی مسیرها پس از بازیابی پشتیبان').catch(() => {});

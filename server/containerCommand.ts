@@ -62,6 +62,10 @@ export function validateDockerRunArgs(value: unknown): string[] {
   const args = validateContainerCommand(value);
   for (const arg of args) {
     if (!arg.startsWith('-')) continue;
+    // Reject all single-dash shorthand flags (e.g. -v/:/host, -m0, -c64) to avoid attached-value bypasses.
+    if (!arg.startsWith('--')) {
+      throw new Error(`پرچم کوتاه docker run غیرمجاز است: ${arg}`);
+    }
     const eqIndex = arg.indexOf('=');
     const flag = (eqIndex === -1 ? arg : arg.slice(0, eqIndex)).toLowerCase();
     if (DENIED_DOCKER_RUN_FLAGS.has(flag)) {

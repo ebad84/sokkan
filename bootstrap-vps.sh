@@ -138,7 +138,7 @@ sudo sysctl --system >/dev/null
 
 log "4/11 Hardening SSH (port remains 22)"
 PERMIT_ROOT_LOGIN="no"
-if ! getent group sudo 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -vq '^root$' && [ "$TARGET_USER" = "root" ]; then
+if [ "$TARGET_USER" = "root" ] && ! getent group sudo 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -vE '^(root)?$' | grep -q .; then
   warn "No non-root sudo user detected — keeping PermitRootLogin prohibit-password to avoid locking you out."
   PERMIT_ROOT_LOGIN="prohibit-password"
 fi
@@ -256,8 +256,11 @@ read_env_file_value() {
     raw="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" .env 2>/dev/null | tail -n 1 | sed -E "s/^[[:space:]]*(export[[:space:]]+)?${key}=//" || true)"
   fi
   raw="${raw%$'\r'}"
-  if { [[ "$raw" == \"*\" ]] || [[ "$raw" == \'*\' ]]; } && [ "${#raw}" -ge 2 ]; then
-    raw="${raw:1:${#raw}-2}"
+  if [ "${#raw}" -ge 2 ]; then
+    case "$raw" in
+      \"*\") raw="${raw:1:${#raw}-2}" ;;
+      \'*\') raw="${raw:1:${#raw}-2}" ;;
+    esac
   fi
   printf '%s' "$raw"
 }
@@ -338,6 +341,17 @@ fi
 if [ "$(read_env_file_value SESSION_SECRET)" = "$(read_env_file_value DATA_ENCRYPTION_KEY)" ]; then
   echo "Error: SESSION_SECRET and DATA_ENCRYPTION_KEY must be different." >&2
   exit 1
+fi
+for secret_key in SESSION_SECRET DATA_ENCRYPTION_KEY; do
+  secret_val="$(read_env_file_value "$secret_key")"
+  if [ "${#secret_val}" -lt 16 ]; then
+    echo "Error: ${secret_key} must be at least 16 characters." >&2
+    exit 1
+  fi
+done
+ENV_PORT="$(read_env_file_value PORT)"
+if [ -n "$ENV_PORT" ] && [[ "$ENV_PORT" =~ ^[0-9]+$ ]]; then
+  PANEL_PORT="$ENV_PORT"
 fi
 
 GENERATED_PASS="no"
@@ -421,13 +435,7 @@ fi
 # Fix directory ownership back to normal user
 if [ "$TARGET_USER" != "root" ]; then
   sudo chown "${TARGET_USER}:${TARGET_USER}" "$INSTALL_DIR"
-  for item in "${INSTALL_DIR}"/*; do
-    [ "$(basename "$item")" = "data" ] && continue
-    sudo chown -R "${TARGET_USER}:${TARGET_USER}" "$item" 2>/dev/null || true
-  done
-  # Hidden entries are not matched by the glob above.
-  [ -e "${INSTALL_DIR}/.env" ] && sudo chown "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/.env"
-  [ -e "${INSTALL_DIR}/.git" ] && sudo chown -R "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/.git"
+  sudo find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name data -exec chown -R "${TARGET_USER}:${TARGET_USER}" {} + 2>/dev/null || true
   sudo chown "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/data" 2>/dev/null || true
   if [ -d "${INSTALL_DIR}/data/workspaces" ]; then
     sudo chown "${TARGET_USER}" "${INSTALL_DIR}/data/workspaces" 2>/dev/null || true
@@ -487,6 +495,9 @@ if [ -n "$MERGED_PROFILES" ]; then
   fi
 elif grep -q '^COMPOSE_PROFILES=' .env; then
   remove_env_key "COMPOSE_PROFILES"
+fi
+if [ "$TARGET_USER" != "root" ] && [ -e "${INSTALL_DIR}/.env" ]; then
+  sudo chown "${TARGET_USER}:${TARGET_USER}" "${INSTALL_DIR}/.env"
 fi
 
 sudo docker compose "${PROFILE_ARGS[@]}" up -d --build --remove-orphans
